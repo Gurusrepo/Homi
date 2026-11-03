@@ -115,6 +115,12 @@ const getAddress = async (request, response) => {
         const userId = request.user_id;
         const { addressId } = request.params;
 
+        if (!/^[1-9]\d*$/.test(addressId)) {
+            return response.status(400).json({
+                error: "Invalid address ID"
+            });
+        }
+
         const query = `
             SELECT address_id, address_label, street,
                    city, state, pincode, landmark
@@ -125,7 +131,7 @@ const getAddress = async (request, response) => {
         const address = await db.get(query, [addressId, userId]);
 
         if (!address) {
-            return response.status(404).send("Address not found");
+            return response.status(404).json("Address not found");
         }
 
         return response.status(200).json(address);
@@ -260,6 +266,12 @@ const deleteAddress = async (request, response) => {
         const userId = request.user_id;
         const { addressId } = request.params;
 
+        if (!/^[1-9]\d*$/.test(addressId)) {
+            return response.status(400).json({
+                error: "Invalid address ID"
+            });
+        }
+
         const query = `
             DELETE FROM addresses
             WHERE address_id = ? AND user_id = ?
@@ -268,7 +280,7 @@ const deleteAddress = async (request, response) => {
         const result = await db.run(query, [addressId, userId]);
 
         if (result.changes === 0) {
-            return response.status(404).send("Address not found");
+            return response.status(404).json("Address not found");
         }
 
         return response.status(200).send("Address deleted successfully");

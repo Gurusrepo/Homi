@@ -22,16 +22,16 @@ const initializedb = () => {
                 filename: dbpath,
                 driver: sqlite3.Database
             });
-
+        
+            await db.run("PRAGMA foreign_keys = ON");
             // create user table 
 
             const createTable = `CREATE TABLE IF NOT EXISTS users(
-                user_id INTEGER PRIMARY KEY AUTOINCREMENT ,
-                name VARCHAR ,
-                user_name VARCHAR UNIQUE,
-                password VARCHAR ,
-                email VARCHAR UNIQUE ,
-                phone VARCHAR )` 
+                name VARCHAR NOT NULL,
+                user_name VARCHAR NOT NULL UNIQUE,
+                password VARCHAR NOT NULL,
+                email VARCHAR NOT NULL UNIQUE,
+                phone VARCHAR NOT NULL )` 
             
             
             await db.run(createTable)
@@ -55,20 +55,27 @@ const initializedb = () => {
             
             // create Address table
             
-            await db.run("PRAGMA foreign_keys = ON")
-            
-            const addressTable = `CREATE TABLE IF NOT EXISTS addresses (
+            const addressTable = `
+            CREATE TABLE IF NOT EXISTS addresses (
                 address_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 address_label VARCHAR NOT NULL,
                 street VARCHAR NOT NULL,
                 city VARCHAR NOT NULL,
                 state VARCHAR NOT NULL,
-                pincode VARCHAR NOT NULL,
+                pincode VARCHAR NOT NULL
+                    CHECK (length(pincode) = 6 AND pincode NOT GLOB '*[^0-9]*'),
                 landmark VARCHAR,
-                FOREIGN KEY (user_id) REFERENCES users(user_id) );`
-            
-            await db.run(addressTable) 
+                FOREIGN KEY (user_id)
+                    REFERENCES users(user_id)
+                    ON DELETE CASCADE);`;
+        
+            await db.run(addressTable); 
+
+            await db.run(`
+                CREATE INDEX IF NOT EXISTS idx_addresses_user_id
+                ON addresses(user_id)
+            `);
             
             
             // Create service categories table
