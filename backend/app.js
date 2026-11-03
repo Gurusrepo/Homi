@@ -7,7 +7,10 @@ app.use(express.json());
 const initializedb = require("./database/database")
 const userroutes = require("./routes/userroutes")
 const serviceroutes = require("./routes/serviceroutes")
+const addressroutes = require("./routes/addressroutes")
 
+
+app.use("/address", addressroutes)
 app.use("/users",userroutes)
 app.use("/",serviceroutes)
 
