@@ -10,7 +10,7 @@ const serviceroutes = require("./routes/serviceroutes")
 const addressroutes = require("./routes/addressroutes")
 
 
-app.use("/address", addressroutes)
+app.use("/useraddress", addressroutes)
 app.use("/users",userroutes)
 app.use("/",serviceroutes)
 

@@ -24,19 +24,23 @@ const initializedb = () => {
             });
         
             await db.run("PRAGMA foreign_keys = ON");
-            // create user table 
 
-            const createTable = `CREATE TABLE IF NOT EXISTS users(
-                name VARCHAR NOT NULL,
-                user_name VARCHAR NOT NULL UNIQUE,
-                password VARCHAR NOT NULL,
-                email VARCHAR NOT NULL UNIQUE,
-                phone VARCHAR NOT NULL )` 
+            
+            // user table 
+
+            const createTable = `CREATE TABLE IF NOT EXISTS users (
+                                    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    name VARCHAR NOT NULL,
+                                    user_name VARCHAR NOT NULL UNIQUE,
+                                    password VARCHAR NOT NULL,
+                                    email VARCHAR NOT NULL UNIQUE,
+                                    phone VARCHAR NOT NULL
+                                );` 
             
             
             await db.run(createTable)
              
-            // create password reset table
+            // password reset table
 
             const createPasswordResetsTable = `
                     CREATE TABLE IF NOT EXISTS password_resets (
@@ -53,7 +57,7 @@ const initializedb = () => {
             await db.exec(createPasswordResetsTable);
             
             
-            // create Address table
+            // Address table
             
             const addressTable = `
             CREATE TABLE IF NOT EXISTS addresses (
@@ -78,7 +82,7 @@ const initializedb = () => {
             `);
             
             
-            // Create service categories table
+            // service categories table
             
                 const createServiceCategoriesTable = `
                     CREATE TABLE IF NOT EXISTS service_categories (
@@ -91,7 +95,7 @@ const initializedb = () => {
             
                 await db.run(createServiceCategoriesTable);
             
-            // Create services table
+            // services table
             
                 const createServicesTable = `
                     CREATE TABLE IF NOT EXISTS services (
@@ -110,6 +114,88 @@ const initializedb = () => {
                 `;
             
                 await db.run(createServicesTable);
+            
+            // booking table
+                const createBookingsTable = `
+                CREATE TABLE IF NOT EXISTS bookings (
+                    booking_id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                    user_id INTEGER NOT NULL,
+                    service_id INTEGER NOT NULL,
+                    address_id INTEGER,
+
+                    -- Address snapshot
+                    address_label TEXT NOT NULL,
+                    street TEXT NOT NULL,
+                    city TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    pincode TEXT NOT NULL,
+                    landmark TEXT,
+
+                    -- Booking details
+                    description TEXT NOT NULL,
+                    preferred_date TEXT NOT NULL,
+                    preferred_time TEXT NOT NULL,
+
+                    -- Pricing
+                    booking_base_price REAL NOT NULL
+                        CHECK (booking_base_price >= 0),
+
+                    estimated_price REAL
+                        CHECK (estimated_price >= 0),
+
+                    final_price REAL
+                        CHECK (final_price >= 0),
+
+                    -- Booking lifecycle
+                    status TEXT NOT NULL DEFAULT 'BOOKING_REQUESTED'
+                        CHECK (status IN (
+                            'BOOKING_REQUESTED',
+                            'PROVIDER_ASSIGNED',
+                            'INSPECTION',
+                            'ESTIMATE_SUBMITTED',
+                            'CUSTOMER_APPROVED',
+                            'SERVICE_IN_PROGRESS',
+                            'COMPLETED',
+                            'CANCELLED'
+                        )),
+
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+                    FOREIGN KEY (user_id)
+                        REFERENCES users(user_id),
+
+                    FOREIGN KEY (service_id)
+                        REFERENCES services(service_id),
+
+                    FOREIGN KEY (address_id)
+                        REFERENCES addresses(address_id)
+                        ON DELETE SET NULL
+                );
+                `;
+
+                await db.run(createBookingsTable);
+
+            // Create indexes
+
+            await db.run(`
+            CREATE INDEX IF NOT EXISTS idx_bookings_user_id
+            ON bookings(user_id);
+            `);
+
+            await db.run(`
+            CREATE INDEX IF NOT EXISTS idx_bookings_address_id
+            ON bookings(address_id);
+            `);
+
+            await db.run(`
+            CREATE INDEX IF NOT EXISTS idx_bookings_status
+            ON bookings(status);
+            `);
+
+            console.log("Bookings table initialized successfully");
+
             
             
             // insert service-categories
