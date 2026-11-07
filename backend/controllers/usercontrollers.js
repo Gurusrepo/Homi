@@ -24,7 +24,7 @@ const createUser = async (request, response) => {
       !email.trim() ||
       !phone.trim()
     ) {
-      return response.status(400).send("Provide Every necessary informations");
+      return response.status(400).send("Provide proper and necessary informations");
     }
 
     if (! /^\d{10}$/.test(phone)){
@@ -35,8 +35,8 @@ const createUser = async (request, response) => {
       return response.status(400).send("Password must not contain spaces");
     }
 
-    if ((password).length < 10) {
-      return response.status(400).send("Password must be minimum 10 characters");
+    if ((password).length < 8) {
+      return response.status(400).send("Password must be minimum 8 characters");
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
@@ -90,10 +90,6 @@ const loginUser = async (request, response) => {
       ){
          return response.status(400).send("Valid Username and password are required")
     }
-    
-    if (/\s/.test(password)) {
-      return response.status(400).send("Password must not contain spaces");
-    }
 
     const getUserQuery = `SELECT user_id, password
                             FROM users
@@ -101,8 +97,11 @@ const loginUser = async (request, response) => {
 
     const getUser = await db.get(getUserQuery, [user_name.trim()]);
 
-    if (!getUser || !await bcrypt.compare(password,getUser.password)){
-      return response.status(401).send("Invalid Username or Password")
+    if (!getUser){
+      return response.status(401).send("Invalid Username")
+    }
+    if (!await bcrypt.compare(password,getUser.password)){
+      return response.status(401).send("Invalid Password")
     }
 
     const secret = process.env.JWT_SECRET;
@@ -135,7 +134,7 @@ const forgotPassword = async (request, response) => {
     const { email } = request.body || {};
 
     if (typeof email !== "string" || !email.trim()) {
-      return response.status(400).send("Valid email is required");
+      return response.status(400).send("Given email is not valid");
     }
 
     const normalizedEmail = email.trim().toLowerCase();
@@ -151,7 +150,7 @@ const forgotPassword = async (request, response) => {
 
     // Same response whether the email exists or not
     if (!user) {
-      return response.status(404).send("Email is not registered");
+      return response.status(404).send("emailId not been registered");
     }
     
     const genericMessage = "OTP sent successfully.";
@@ -244,7 +243,7 @@ const resetPassword = async (request, response) => {
       !otp.trim() ||
       !newPassword
     ) {
-      return response.status(400).send("All fields are required");
+      return response.status(400).send("All required fields must be valid");
     }
 
     const normalizedEmail = email.trim().toLowerCase();
@@ -257,9 +256,9 @@ const resetPassword = async (request, response) => {
       return response.status(400).send("OTP must contain 6 digits");
     }
 
-    if (newPassword.length < 10 || /\s/.test(newPassword)) {
+    if (newPassword.length < 8 || /\s/.test(newPassword)) {
       return response.status(400).send(
-        "Password must be at least 10 characters and contain no spaces"
+        "Password must be at least 8 characters and contain no spaces"
       );
     }
 
@@ -438,13 +437,6 @@ const getUser = async (request, response) => {
     return response.status(500).send("Unable to retreve Profile");
   }
 };
-
-//update User
-
-
-
-
-
 
 
 // patch update the User

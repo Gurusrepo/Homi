@@ -1,0 +1,324 @@
+const initializedb = require("../database/database");
+
+const createBooking = async (request, response) => {
+    try {
+
+        const userId = request.user_id;
+
+        // validate userId
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({
+                error: "Invalid authentication"
+            });
+        }
+        
+        // validate request body
+        if (
+            !request.body ||
+            typeof request.body !== "object" ||
+            Array.isArray(request.body)
+        ) {
+            return response.status(400).json({
+                error: "Invalid request body"
+            });
+        }
+        
+
+        // validate fields(avoid unnneccesary fields & prevent using their own userId) 
+
+        const allowedFields = [
+            "service_id",
+            "address_id",
+            "description",
+            "preferred_date",
+            "preferred_time"
+        ];
+        
+        const invalidFields = Object.keys(request.body).filter(
+            field => !allowedFields.includes(field)
+        );
+        
+        if (invalidFields.length > 0) {
+            return response.status(400).json({
+                error: `Unexpected fields: ${invalidFields.join(", ")}`
+            });
+        }
+
+        const {
+            service_id,
+            address_id,
+            description,
+            preferred_date,
+            preferred_time
+        } = request.body || {};
+
+        // 1. Validate required fields
+
+        if (
+            !Number.isInteger(service_id) ||
+            service_id <= 0
+        ) {
+            return response.status(400).json({
+                error: "Invalid service ID"
+            });
+        }
+
+        if (
+            !Number.isInteger(address_id) ||
+            address_id <= 0
+        ) {
+            return response.status(400).json({
+                error: "Invalid address ID"
+            });
+        }
+
+        if (
+            typeof description !== "string" ||
+            !description.trim()
+        ) {
+            return response.status(400).json({
+                error: "Description must be a non-empty string"
+            });
+        }
+
+        if (description.trim().length > 600) {
+            return response.status(400).json({
+                error: "Description cannot exceed 600 characters"
+            });
+        }
+
+        // start database server
+
+        const db = await initializedb();
+
+        // Get current date and time in India
+
+        const indiaParts = new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Asia/Kolkata",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23"
+        }).formatToParts(new Date());
+
+        const indiaTime = Object.fromEntries(
+            indiaParts.map(part => [part.type, part.value])
+        );
+
+        const today =
+            `${indiaTime.year}-${indiaTime.month}-${indiaTime.day}`;
+
+        const currentMinutes =
+            Number(indiaTime.hour) * 60 +
+            Number(indiaTime.minute);
+
+
+        // 2 Validate date format and actual calendar date
+
+        const dateMatch = typeof preferred_date === "string"
+            ? preferred_date.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+            : null;
+
+        if (!dateMatch) {
+            return response.status(400).json({
+                error: "Date must be in YYYY-MM-DD format"
+            });
+        }
+
+        const year = Number(dateMatch[1]);
+        const month = Number(dateMatch[2]);
+        const day = Number(dateMatch[3]);
+
+        const validDate = new Date(Date.UTC(year, month - 1, day));
+
+        if (
+            validDate.getUTCFullYear() !== year ||
+            validDate.getUTCMonth() !== month - 1 ||
+            validDate.getUTCDate() !== day
+        ) {
+            return response.status(400).json({
+                error: "Invalid calendar date"
+            });
+        }
+
+
+        //  Reject past dates
+
+        if (preferred_date < today) {
+            return response.status(400).json({
+                error: "Past dates are not allowed"
+            });
+        }
+
+
+        // 3. Validate AM/PM time
+
+        if (typeof preferred_time !== "string") {
+            return response.status(400).json({
+                error: "Invalid preferred time"
+            });
+        }
+
+        const timeMatch = preferred_time.trim().match(
+            /^(0?[1-9]|1[0-2]):([0-5]\d)\s?(AM|PM)$/i
+        );
+
+        if (!timeMatch) {
+            return response.status(400).json({
+                error: "Time must be in 12-hour format, e.g. 10:00 AM"
+            });
+        }
+
+        let hours = Number(timeMatch[1]);
+        const minutes = Number(timeMatch[2]);
+        const period = timeMatch[3].toUpperCase();
+
+        if (period === "PM" && hours !== 12) {
+            hours += 12;
+        }
+
+        if (period === "AM" && hours === 12) {
+            hours = 0;
+        }
+
+        const selectedMinutes = hours * 60 + minutes;
+
+
+        //  Reject past times only when booking for today
+
+        if (
+            preferred_date === today &&
+            selectedMinutes <= currentMinutes
+        ) {
+            return response.status(400).json({
+                error: "Please select a future time"
+            });
+        }
+
+
+        // Store time in 24-hour format
+
+        const normalizedTime =
+            `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+
+        // 4. Check whether the service is active
+
+        const serviceQuery = `
+            SELECT
+                s.service_id,
+                s.service_name,
+                s.base_price
+            FROM services s
+            INNER JOIN service_categories sc
+                ON s.category_id = sc.category_id
+            WHERE s.service_id = ?
+                AND s.is_active = 1
+                AND sc.is_active = 1
+        `;
+
+        const service = await db.get(serviceQuery, [service_id]);
+
+        if (!service) {
+            return response.status(404).json({
+                error: "Service not found or unavailable"
+            });
+        }
+
+        // 5. Verify address ownership
+
+        const addressQuery = `
+            SELECT
+                address_id,
+                address_label,
+                street,
+                city,
+                state,
+                pincode,
+                landmark
+            FROM addresses
+            WHERE address_id = ?
+                AND user_id = ?
+        `;
+
+        const address = await db.get(addressQuery, [
+            address_id,
+            userId
+        ]);
+
+        if (!address) {
+            return response.status(404).json({
+                error: "Address not found"
+            });
+        }
+
+        // 6. Create booking with address and price snapshots
+
+        const insertQuery = `
+            INSERT INTO bookings (
+                user_id,
+                service_id,
+                address_id,
+                address_label,
+                street,
+                city,
+                state,
+                pincode,
+                landmark,
+                description,
+                preferred_date,
+                preferred_time,
+                booking_base_price,
+                status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `;
+
+        const result = await db.run(insertQuery, [
+            userId,
+            service.service_id,
+            address.address_id,
+            address.address_label,
+            address.street,
+            address.city,
+            address.state,
+            address.pincode,
+            address.landmark,
+            description.trim(),
+            preferred_date,
+            normalizedTime,
+            service.base_price,
+            "BOOKING_REQUESTED"
+        ]);
+
+        // 7. Send response
+
+        return response.status(201).json({
+            message: "Booking created successfully",
+            booking: {
+                booking_id: result.lastID,
+                service_id: service.service_id,
+                service_name: service.service_name,
+                address_id: address.address_id,
+                booking_base_price: service.base_price,
+                estimated_price: null,
+                final_price: null,
+                preferred_date,
+                preferred_time: normalizedTime,
+                status: "BOOKING_REQUESTED"
+            }
+        });
+
+    } catch (err) {
+        console.error("Create booking error:", err.message);
+
+        return response.status(500).json({
+            error: "Unable to create booking"
+        });
+    }
+};
+
+module.exports = {
+    createBooking
+};

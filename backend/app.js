@@ -8,12 +8,13 @@ const initializedb = require("./database/database")
 const userroutes = require("./routes/userroutes")
 const serviceroutes = require("./routes/serviceroutes")
 const addressroutes = require("./routes/addressroutes")
+const bookingroutes = require("./routes/bookingroutes");
 
 
 app.use("/useraddress", addressroutes)
 app.use("/users",userroutes)
 app.use("/",serviceroutes)
-
+app.use("/api/bookings", bookingroutes);
 
 const startServer = async () => {
     try {
