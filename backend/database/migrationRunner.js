@@ -12,7 +12,8 @@ const runMigrations = async (db) => {
 
         // List migrations in execution order
         const migrations = [
-            require("./migrations/001_address_integrity")
+            require("./migrations/001_address_integrity"),
+            require("./migrations/002_users_integrity")
         ];
 
         for (const migration of migrations) {

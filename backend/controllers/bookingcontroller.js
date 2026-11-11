@@ -319,6 +319,233 @@ const createBooking = async (request, response) => {
     }
 };
 
+
+const getUserBookings = async (request, response) => {
+    try {
+        const userId = request.user_id;
+
+        // 1. Validate authenticated user
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({
+                error: "Invalid authentication"
+            });
+        }
+
+        // 2. Validate pagination parameters
+        const { page = "1", limit = "10", status } = request.query;
+
+        if (
+            !/^[1-9]\d*$/.test(page) ||
+            !/^[1-9]\d*$/.test(limit)
+        ) {
+            return response.status(400).json({
+                error: "Page and limit must be positive integers"
+            });
+        }
+
+        const currentPage = Number(page);
+        const pageLimit = Number(limit);
+
+        if (
+            !Number.isSafeInteger(currentPage) ||
+            !Number.isSafeInteger(pageLimit) ||
+            pageLimit > 50
+        ) {
+            return response.status(400).json({
+                error: "Invalid pagination values. Maximum limit is 50"
+            });
+        }
+
+        // 3. Validate booking status
+        const allowedStatuses = [
+            "BOOKING_REQUESTED",
+            "PROVIDER_ASSIGNED",
+            "INSPECTION",
+            "ESTIMATE_SUBMITTED",
+            "CUSTOMER_APPROVED",
+            "SERVICE_IN_PROGRESS",
+            "COMPLETED",
+            "CANCELLED"
+        ];
+
+        if (
+            status !== undefined &&
+            (
+                typeof status !== "string" ||
+                !allowedStatuses.includes(status)
+            )
+        ) {
+            return response.status(400).json({
+                error: "Invalid booking status"
+            });
+        }
+
+        const db = await initializedb();
+
+        const offset = (currentPage - 1) * pageLimit;
+
+        // 4. Build query conditions
+        let conditions = "WHERE b.user_id = ?";
+        let params = [userId];
+
+        if (status !== undefined) {
+            conditions += " AND b.status = ?";
+            params.push(status);
+        }
+
+        // 5. Get total booking count
+        const countQuery = `
+            SELECT COUNT(*) AS totalBookings
+            FROM bookings b
+            ${conditions}
+        `;
+
+        const countResult = await db.get(countQuery, params);
+
+        const totalBookings = countResult.totalBookings;
+        const totalPages = Math.ceil(totalBookings / pageLimit);
+
+        // 6. Fetch bookings with pagination
+        const bookingsQuery = `
+            SELECT
+                b.booking_id,
+                b.service_id,
+                s.service_name,
+                b.address_id,
+                b.address_label,
+                b.street,
+                b.city,
+                b.state,
+                b.pincode,
+                b.landmark,
+                b.description,
+                b.booking_base_price,
+                b.estimated_price,
+                b.final_price,
+                b.preferred_date,
+                b.preferred_time,
+                b.status,
+                b.created_at
+            FROM bookings b
+            INNER JOIN services s
+                ON b.service_id = s.service_id
+            ${conditions}
+            ORDER BY b.created_at DESC, b.booking_id DESC
+            LIMIT ? OFFSET ?
+        `;
+
+        const bookings = await db.all(bookingsQuery, [
+            ...params,
+            pageLimit,
+            offset
+        ]);
+
+        // 7. Send response
+        return response.status(200).json({
+            message: "Bookings fetched successfully",
+            pagination: {
+                currentPage,
+                limit: pageLimit,
+                totalBookings,
+                totalPages
+            },
+            bookings
+        });
+
+    } catch (err) {
+        console.error("Get bookings error:", err.message);
+
+        return response.status(500).json({
+            error: "Unable to fetch bookings"
+        });
+    }
+};
+
+
+const getBookingById = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        // 1. Validate authentication
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({
+                error: "Invalid authentication"
+            });
+        }
+
+        // 2. Validate booking ID
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({
+                error: "Invalid booking ID"
+            });
+        }
+
+        const id = Number(bookingId);
+
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({
+                error: "Invalid booking ID"
+            });
+        }
+
+        const db = await initializedb();
+
+        // 3. Fetch booking belonging to authenticated user
+        const bookingQuery = `
+            SELECT
+                b.booking_id,
+                b.service_id,
+                s.service_name,
+                b.address_id,
+                b.address_label,
+                b.street,
+                b.city,
+                b.state,
+                b.pincode,
+                b.landmark,
+                b.description,
+                b.booking_base_price,
+                b.estimated_price,
+                b.final_price,
+                b.preferred_date,
+                b.preferred_time,
+                b.status,
+                b.created_at
+            FROM bookings b
+            INNER JOIN services s
+                ON b.service_id = s.service_id
+            WHERE b.booking_id = ?
+                AND b.user_id = ?
+        `;
+
+        const booking = await db.get(bookingQuery, [
+            id,
+            userId
+        ]);
+
+        // 4. Check booking availability
+        if (!booking) {
+            return response.status(404).json({
+                error: "Booking not found"
+            });
+        }
+
+        // 5. Send response
+        return response.status(200).json({
+            message: "Booking fetched successfully",
+            booking
+        });
+
+    } catch (err) {
+        console.error("Get booking error:", err.message);
+
+        return response.status(500).json({
+            error: "Unable to fetch booking"
+        });
+    }
+};
+
 module.exports = {
-    createBooking
+    createBooking, getUserBookings,getBookingById
 };
