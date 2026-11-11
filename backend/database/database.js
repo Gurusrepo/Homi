@@ -1,6 +1,7 @@
 const { open } = require("sqlite");
 const sqlite3 = require("sqlite3");
 const path = require("path");
+const runMigrations = require("./migrationRunner");
 
 const dbpath = path.join(__dirname, "database.db");
 
@@ -193,8 +194,9 @@ const initializedb = () => {
             CREATE INDEX IF NOT EXISTS idx_bookings_status
             ON bookings(status);
             `);
-
-            console.log("Bookings table initialized successfully");
+            
+            // Run database migrations
+            await runMigrations(db);
 
             
             
