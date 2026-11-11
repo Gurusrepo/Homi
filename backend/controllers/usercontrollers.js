@@ -5,6 +5,10 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");  // built-in module
 const nodemailer = require("nodemailer"); // mail otp verification
 
+// Email validation
+const isValidEmail = (email) =>
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
 // register user
 
 const createUser = async (request, response) => {
@@ -27,6 +31,11 @@ const createUser = async (request, response) => {
       return response.status(400).send("Provide proper and necessary informations");
     }
 
+
+    if (!isValidEmail(normalizedEmail)) {
+      return response.status(400).send("Invalid email format");
+    }
+
     if (! /^\d{10}$/.test(phone)){
       return response.status(400).send("Invalid Mobile Number")
     }
@@ -47,10 +56,11 @@ const createUser = async (request, response) => {
     await db.run(createUserQuery, [
       name.trim(),
       user_name.trim(),
-      email.trim(),
+      email.trim().toLowerCase(),
       hashedPassword,
       phone.trim(),
     ]);
+
     return response.status(201).send("User created Successfully");
   } catch (err) {
 
@@ -97,11 +107,10 @@ const loginUser = async (request, response) => {
 
     const getUser = await db.get(getUserQuery, [user_name.trim()]);
 
-    if (!getUser){
-      return response.status(401).send("Invalid Username")
-    }
-    if (!await bcrypt.compare(password,getUser.password)){
-      return response.status(401).send("Invalid Password")
+    if (!getUser ||
+        !(await bcrypt.compare(password, getUser.password))
+      ) {
+        return response.status(401).send("Invalid username or password");
     }
 
     const secret = process.env.JWT_SECRET;
@@ -136,10 +145,11 @@ const forgotPassword = async (request, response) => {
     if (typeof email !== "string" || !email.trim()) {
       return response.status(400).send("Given email is not valid");
     }
+    
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    if (!isValidEmail(normalizedEmail)) {
       return response.status(400).send("Invalid email format");
     }
 
@@ -149,11 +159,12 @@ const forgotPassword = async (request, response) => {
     );
 
     // Same response whether the email exists or not
-    if (!user) {
-      return response.status(404).send("emailId not been registered");
+    const genericMessage =
+        "If the email is registered, an OTP will be sent.";
+
+      if (!user) {
+        return response.status(200).send(genericMessage);
     }
-    
-    const genericMessage = "OTP sent successfully.";
 
     
     const otp = crypto.randomInt(100000, 1000000).toString();
@@ -248,7 +259,7 @@ const resetPassword = async (request, response) => {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    if (!isValidEmail(normalizedEmail)) {
       return response.status(400).send("Invalid email format");
     }
 
@@ -393,26 +404,6 @@ const resetPassword = async (request, response) => {
 };
 
 
-
-
-
-
-//get all user for temporary
-
-const getUsers = async (request, response) => {
-  try {
-    const db = await initializedb();
-    const getUsers = `SELECT user_id, name, user_name, email, phone
-                        FROM users`;
-
-    const users = await db.all(getUsers);
-    response.status(200).send(users);
-  } catch (err) {
-    console.error("Get User Error:" , err.message)
-    response.status(500).send("Unabe to retrieve Users");
-  }
-};
-
 //GET Authenticated customer profile
 
 const getUser = async (request, response) => {
@@ -445,12 +436,19 @@ const updateUser = async (request, response) => {
   try {
     const db = await initializedb();
     const userId = request.user_id;
-    const body = request.body || {};
+    const body = request.body;
+
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return response.status(400).send("Invalid request body");
+    }
 
     const allowedFields = [
       "name",
       "user_name",
-      "password",
       "email",
       "phone",
     ];
@@ -458,43 +456,46 @@ const updateUser = async (request, response) => {
     const entries = Object.entries(body);
 
     if (entries.length === 0) {
-      return response.status(400).send("Cannot update Empty");
+      return response.status(400).send("Cannot update empty profile");
     }
 
-    // Validate all fields before changing the database
+    const updates = {};
+
+    // Validate and normalize all fields
     for (const [key, value] of entries) {
       if (!allowedFields.includes(key)) {
-        return response.status(400).send(`Invalid : ${key}`);
+        return response.status(400).send(`Invalid field: ${key}`);
       }
 
       if (typeof value !== "string" || !value.trim()) {
-        return response.status(400).send(`${key} must be a non-empty and can only have characters`);
+        return response.status(400).send(
+          `${key} must be a non-empty string`
+        );
       }
 
-      if (key === "password" && value.length < 10) {
-        return response.status(400).send("Password must be at least 10 characters");
-      }
-      if (key === "phone" && !/^\d{10}$/.test(value)) {
-        return response.status(400).send("Invalid mobile number");
-      }
-      
-      if (key === "password" && /\s/.test(value)) {
-        return response.status(400).send("Password must not contain spaces");
+      const normalizedValue = value.trim();
+
+      if (key === "email") {
+        const normalizedEmail = normalizedValue.toLowerCase();
+
+        if (!isValidEmail(normalizedEmail)) {
+          return response.status(400).send("Invalid email format");
+        }
+
+        updates.email = normalizedEmail;
+      } 
+      else if (key === "phone") {
+        if (!/^\d{10}$/.test(normalizedValue)) {
+          return response.status(400).send("Invalid mobile number");
+        }
+
+        updates.phone = normalizedValue;
+      } 
+      else {
+        updates[key] = normalizedValue;
       }
     }
 
-    // Prepare all changes first
-    const updates = {};
-
-    for (const [key, value] of entries) {
-      updates[key] =
-        key === "password"
-          ? await bcrypt.hash(value, 10)
-          : value.trim();
-    }
-
-    // Column names come only from the allowlist above.
-    // User-supplied values remain parameterized.
     const setClause = Object.keys(updates)
       .map((key) => `${key} = ?`)
       .join(", ");
@@ -510,10 +511,11 @@ const updateUser = async (request, response) => {
     const result = await db.run(query, [...values, userId]);
 
     if (result.changes === 0) {
-      return response.status(404).send("User not found or no changes made");
+      return response.status(404).send("User not found");
     }
 
     return response.status(200).send("Profile updated successfully");
+
   } catch (err) {
     if (err.message.includes("UNIQUE constraint failed: users.user_name")) {
       return response.status(409).send("Username already exists");
@@ -531,7 +533,6 @@ const updateUser = async (request, response) => {
 
 module.exports = {
   createUser,
-  getUsers,
   getUser,
   loginUser,
   updateUser,
