@@ -8,6 +8,9 @@ const userroutes = require("./routes/userroutes");
 const serviceroutes = require("./routes/serviceroutes");
 const addressroutes = require("./routes/addressroutes");
 const bookingroutes = require("./routes/bookingroutes");
+const providerbookings = require("./routes/providerbookings");
+const adminbookings = require("./routes/adminbookings");
+const notificationroutes = require("./routes/notificationroutes");
 const notFound = require("./middleware/notFound");
 const errorHandler = require("./middleware/errorHandler");
 
@@ -19,6 +22,14 @@ app.use("/", serviceroutes);
 // at both paths to keep the frontend and direct API clients working.
 app.use("/api/bookings", bookingroutes);
 app.use("/bookings", bookingroutes);
+
+// Provider booking workflow (partner app backend)
+app.use("/provider/bookings", providerbookings);
+
+// Admin booking operations (backend-only, no frontend)
+app.use("/admin/bookings", adminbookings);
+
+app.use("/notifications", notificationroutes);
 
 app.use(notFound);
 app.use(errorHandler);

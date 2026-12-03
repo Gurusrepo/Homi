@@ -3,27 +3,88 @@ const sqlite3 = require("sqlite3");
 const path = require("path");
 const runMigrations = require("./migrationRunner");
 
-const dbpath = path.join(__dirname, "database.db");
+const DEFAULT_DB_PATH = path.join(__dirname, "database.db");
+
+// Resolve the database file at initialization time so tests can point
+// DATABASE_PATH at a temporary database instead of the real one.
+const resolveDatabasePath = () => {
+    const configuredPath = process.env.DATABASE_PATH;
+
+    if (typeof configuredPath === "string" && configuredPath.trim()) {
+        return path.resolve(configuredPath.trim());
+    }
+
+    return DEFAULT_DB_PATH;
+};
+
+const INIT_LOCK_TIMEOUT_MS = 10000;
+
+// Serialise initialization across processes. The lock lives in its own
+// database file so migrations can keep managing their own transactions.
+const acquireInitializationLock = async (dbpath) => {
+    const lockDb = await open({
+        filename: `${dbpath}.init-lock.db`,
+        driver: sqlite3.Database
+    });
+
+    try {
+        await lockDb.run(`PRAGMA busy_timeout = ${INIT_LOCK_TIMEOUT_MS}`);
+        await lockDb.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+        try {
+            await lockDb.close();
+        } catch {
+            // Preserve the original lock acquisition error.
+        }
+
+        throw error;
+    }
+
+    return async () => {
+        try {
+            await lockDb.exec("COMMIT");
+        } catch {
+            // Closing the connection releases the lock even if COMMIT fails.
+        } finally {
+            await lockDb.close();
+        }
+    };
+};
 
 let dbPromise = null;
+let connectionInvalidationPromise = null;
+let unavailableError = null;
 
-const initializedb = () => {
+const initializedb = async () => {
+    if (unavailableError) {
+        throw unavailableError;
+    }
+
+    if (connectionInvalidationPromise) {
+        await connectionInvalidationPromise;
+    }
 
     if (dbPromise) {
         return dbPromise;
     }
 
+    const dbpath = resolveDatabasePath();
+
     dbPromise = (async () => {
 
         let db = null;
+        let releaseInitializationLock = null;
         
         try {
 
-                db = await open({
+            releaseInitializationLock = await acquireInitializationLock(dbpath);
+
+            db = await open({
                 filename: dbpath,
                 driver: sqlite3.Database
             });
         
+            await db.run("PRAGMA busy_timeout = 5000");
             await db.run("PRAGMA foreign_keys = ON");
 
             
@@ -153,6 +214,7 @@ const initializedb = () => {
                         CHECK (status IN (
                             'BOOKING_REQUESTED',
                             'PROVIDER_ASSIGNED',
+                            'PROVIDER_CONFIRMED',
                             'INSPECTION',
                             'ESTIMATE_SUBMITTED',
                             'CUSTOMER_APPROVED',
@@ -219,6 +281,18 @@ const initializedb = () => {
                 ];
             
                 for (const category of categories) {
+
+                    const existingCategory = await db.get(
+                        `SELECT category_id
+                         FROM service_categories
+                         WHERE category_name = ?`,
+                        [category]
+                    );
+
+                    if (existingCategory) {
+                        continue;
+                    }
+
                     await db.run(insertCategory, [category]);
                 }
             
@@ -299,7 +373,18 @@ const initializedb = () => {
                 if (!category) {
                     throw new Error(`Category not found: ${category_name}`);
                 }
-            
+
+                const existingService = await db.get(
+                    `SELECT service_id
+                     FROM services
+                     WHERE category_id = ? AND service_name = ?`,
+                    [category.category_id, service_name]
+                );
+
+                if (existingService) {
+                    continue;
+                }
+
                 await db.run(insertService, [
                     category.category_id,
                     service_name,
@@ -316,18 +401,88 @@ const initializedb = () => {
             console.error(err.stack || err);
         
             if (db) {
-                await db.close();
+                try {
+                    await db.close();
+                } catch (closeError) {
+                    console.error("Failed to close the database after an initialization error:");
+                    console.error(closeError.stack || closeError);
+                }
             }
         
             dbPromise = null;
         
             throw err;
+
+        } finally {
+
+            if (releaseInitializationLock) {
+                try {
+                    await releaseInitializationLock();
+                } catch (releaseError) {
+                    console.error("Failed to release the database initialization lock:");
+                    console.error(releaseError.stack || releaseError);
+                }
+            }
+
         }
         
         })();
 
     return dbPromise;
 };
+
+const invalidateConnection = async (connection) => {
+    if (connectionInvalidationPromise) {
+        return connectionInvalidationPromise;
+    }
+
+    const cachedPromise = dbPromise;
+    if (!cachedPromise) {
+        return;
+    }
+
+    const invalidation = (async () => {
+        let cachedConnection;
+        try {
+            cachedConnection = await cachedPromise;
+        } catch {
+            return;
+        }
+
+        if (cachedConnection !== connection) {
+            return;
+        }
+
+        unavailableError = new Error(
+            "Database connection is unavailable after a transaction rollback failure"
+        );
+        if (dbPromise === cachedPromise) {
+            dbPromise = null;
+        }
+
+        try {
+            await cachedConnection.close();
+            unavailableError = null;
+        } catch (error) {
+            unavailableError = new Error(
+                "Database connection could not be closed after a transaction rollback failure"
+            );
+            throw error;
+        }
+    })();
+
+    connectionInvalidationPromise = invalidation;
+    try {
+        await invalidation;
+    } finally {
+        if (connectionInvalidationPromise === invalidation) {
+            connectionInvalidationPromise = null;
+        }
+    }
+};
+
+initializedb.resolveDatabasePath = resolveDatabasePath;
+initializedb.invalidateConnection = invalidateConnection;
 
 module.exports = initializedb;
 

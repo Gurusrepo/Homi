@@ -1,6 +1,32 @@
 const initializedb = require("../database/database");
+const createCustomerNotification = require("../services/customerNotificationService");
+
+const invalidateAfterRollbackFailure = async (
+    db,
+    operation,
+    rollbackError,
+    originalError
+) => {
+    console.error(
+        `${operation} rollback failed:`,
+        rollbackError,
+        "Original error:",
+        originalError
+    );
+    try {
+        await initializedb.invalidateConnection(db);
+    } catch (invalidationError) {
+        console.error(
+            `${operation} database connection invalidation failed:`,
+            invalidationError
+        );
+    }
+};
 
 const createBooking = async (request, response) => {
+    let db;
+    let transactionStarted = false;
+
     try {
 
         const userId = request.user_id;
@@ -89,7 +115,7 @@ const createBooking = async (request, response) => {
 
         // start database server
 
-        const db = await initializedb();
+        db = await initializedb();
 
         // Get current date and time in India
 
@@ -275,6 +301,9 @@ const createBooking = async (request, response) => {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
 
+        await db.exec("BEGIN IMMEDIATE;");
+        transactionStarted = true;
+
         const result = await db.run(insertQuery, [
             userId,
             service.service_id,
@@ -291,6 +320,19 @@ const createBooking = async (request, response) => {
             service.base_price,
             "BOOKING_REQUESTED"
         ]);
+
+        await createCustomerNotification(db, {
+            customerId: userId,
+            type: "BOOKING_CREATED",
+            title: "Booking received",
+            message: `Your booking #${result.lastID} has been created.`,
+            bookingId: result.lastID,
+            sourceType: "bookings",
+            sourceId: result.lastID
+        });
+
+        await db.exec("COMMIT;");
+        transactionStarted = false;
 
         // 7. Send response
 
@@ -311,6 +353,23 @@ const createBooking = async (request, response) => {
         });
 
     } catch (err) {
+        if (db && transactionStarted) {
+            try {
+                await db.exec("ROLLBACK;");
+                transactionStarted = false;
+            } catch (rollbackError) {
+                await invalidateAfterRollbackFailure(
+                    db,
+                    "Create booking",
+                    rollbackError,
+                    err
+                );
+                return response.status(500).json({
+                    error: "Unable to create booking"
+                });
+            }
+        }
+
         console.error("Create booking error:", err.message);
 
         return response.status(500).json({
@@ -676,6 +735,7 @@ const cancelBooking = async (request, response) => {
         const cancellableStatuses = [
             "BOOKING_REQUESTED",
             "PROVIDER_ASSIGNED",
+            "PROVIDER_CONFIRMED",
             "INSPECTION",
             "ESTIMATE_SUBMITTED",
             "CUSTOMER_APPROVED"
@@ -724,6 +784,16 @@ const cancelBooking = async (request, response) => {
             throw new Error("Booking cancellation update failed");
         }
 
+        await createCustomerNotification(db, {
+            customerId: userId,
+            type: "BOOKING_CANCELLED",
+            title: "Booking cancelled",
+            message: `Your booking #${id} has been cancelled.`,
+            bookingId: id,
+            sourceType: "customer_booking_cancellations",
+            sourceId: cancellationResult.lastID
+        });
+
         // 10. Commit transaction
         await db.exec("COMMIT;");
         transactionStarted = false;
@@ -746,8 +816,17 @@ const cancelBooking = async (request, response) => {
         if (db && transactionStarted) {
             try {
                 await db.exec("ROLLBACK;");
+                transactionStarted = false;
             } catch (rollbackError) {
-                console.error("Cancellation rollback error:", rollbackError.message);
+                await invalidateAfterRollbackFailure(
+                    db,
+                    "Cancellation",
+                    rollbackError,
+                    error
+                );
+                return response.status(500).json({
+                    error: "Unable to cancel booking"
+                });
             }
         }
 
@@ -761,6 +840,9 @@ const cancelBooking = async (request, response) => {
 
 
 const rescheduleBooking = async (request, response) => {
+    let db;
+    let transactionStarted = false;
+
     try {
         const userId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -914,7 +996,9 @@ const rescheduleBooking = async (request, response) => {
             `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 
         // 7. Check booking ownership and status
-        const db = await initializedb();
+        db = await initializedb();
+        await db.exec("BEGIN IMMEDIATE;");
+        transactionStarted = true;
 
         const booking = await db.get(`
             SELECT booking_id, preferred_date, preferred_time, status
@@ -924,6 +1008,8 @@ const rescheduleBooking = async (request, response) => {
         `, [id, userId]);
 
         if (!booking) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
             return response.status(404).json({
                 error: "Booking not found"
             });
@@ -931,6 +1017,8 @@ const rescheduleBooking = async (request, response) => {
 
         // Allow rescheduling only before provider assignment
         if (booking.status !== "BOOKING_REQUESTED") {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
             return response.status(409).json({
                 error: "This booking cannot be rescheduled at its current stage"
             });
@@ -953,10 +1041,39 @@ const rescheduleBooking = async (request, response) => {
         ]);
 
         if (result.changes !== 1) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
             return response.status(409).json({
                 error: "Booking could not be rescheduled"
             });
         }
+
+        const rescheduleResult = await db.run(
+            `INSERT INTO booking_reschedule_history (
+                booking_id, previous_date, previous_time, new_date, new_time
+             )
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+                id,
+                booking.preferred_date,
+                booking.preferred_time,
+                preferred_date,
+                normalizedTime
+            ]
+        );
+
+        await createCustomerNotification(db, {
+            customerId: userId,
+            type: "BOOKING_RESCHEDULED",
+            title: "Booking rescheduled",
+            message: `Your booking #${id} is scheduled for ${preferred_date} at ${normalizedTime}.`,
+            bookingId: id,
+            sourceType: "booking_reschedule_history",
+            sourceId: rescheduleResult.lastID
+        });
+
+        await db.exec("COMMIT;");
+        transactionStarted = false;
 
         // 9. Return updated schedule
         return response.status(200).json({
@@ -972,6 +1089,23 @@ const rescheduleBooking = async (request, response) => {
         });
 
     } catch (error) {
+        if (db && transactionStarted) {
+            try {
+                await db.exec("ROLLBACK;");
+                transactionStarted = false;
+            } catch (rollbackError) {
+                await invalidateAfterRollbackFailure(
+                    db,
+                    "Reschedule booking",
+                    rollbackError,
+                    error
+                );
+                return response.status(500).json({
+                    error: "Unable to reschedule booking"
+                });
+            }
+        }
+
         console.error("Reschedule booking error:", error.message);
 
         return response.status(500).json({
@@ -981,6 +1115,584 @@ const rescheduleBooking = async (request, response) => {
 };
 
 
+const approveEstimate = async (request, response) => {
+    let db;
+    let transactionStarted = false;
+
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        // Validate request body
+        if (
+            !request.body ||
+            typeof request.body !== "object" ||
+            Array.isArray(request.body)
+        ) {
+            return response.status(400).json({ error: "Invalid request body" });
+        }
+
+        const { estimate_version } = request.body;
+
+        if (!Number.isInteger(estimate_version) || estimate_version <= 0) {
+            return response.status(400).json({
+                error: "Valid estimate version is required"
+            });
+        }
+
+        db = await initializedb();
+        await db.exec("BEGIN IMMEDIATE;");
+        transactionStarted = true;
+
+        // Step 1: Lookup + ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id, status
+             FROM bookings
+             WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        // Step 2: Status check → 409 if invalid
+        if (booking.status !== "ESTIMATE_SUBMITTED") {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Booking is not in ESTIMATE_SUBMITTED state"
+            });
+        }
+
+        // Step 3: Validate exact estimate version is PENDING → 409 if mismatch
+        const estimate = await db.get(
+            `SELECT * FROM booking_estimates
+             WHERE booking_id = ? AND version = ? AND status = 'PENDING'`,
+            [id, estimate_version]
+        );
+
+        if (!estimate) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Estimate version not found or not pending"
+            });
+        }
+
+        // Step 4: Update booking with optimistic guard + price copy
+        const result = await db.run(
+            `UPDATE bookings
+             SET estimated_price = ?,
+                 final_price = ?,
+                 status = 'CUSTOMER_APPROVED',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE booking_id = ? AND status = 'ESTIMATE_SUBMITTED'`,
+            [estimate.estimated_price, estimate.final_price_proposed, id]
+        );
+
+        if (result.changes !== 1) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Booking was modified by another request"
+            });
+        }
+
+        // Step 5: Mark estimate as APPROVED with optimistic guard
+        const approveResult = await db.run(
+            `UPDATE booking_estimates
+             SET status = 'APPROVED', responded_at = CURRENT_TIMESTAMP
+             WHERE booking_id = ? AND version = ?`,
+            [id, estimate_version]
+        );
+
+        if (approveResult.changes !== 1) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Estimate was modified by another request"
+            });
+        }
+
+        // Step 6: Status history
+        await db.run(
+            `INSERT INTO booking_status_history
+             (booking_id, from_status, to_status, changed_by, changed_by_role, notes)
+             VALUES (?, 'ESTIMATE_SUBMITTED', 'CUSTOMER_APPROVED', ?, 'CUSTOMER', ?)`,
+            [id, userId, `Customer approved estimate version ${estimate_version}`]
+        );
+
+        await db.exec("COMMIT;");
+        transactionStarted = false;
+
+        return response.status(200).json({
+            message: "Estimate approved successfully",
+            booking: {
+                booking_id: id,
+                status: "CUSTOMER_APPROVED",
+                estimated_price: estimate.estimated_price,
+                final_price: estimate.final_price_proposed
+            },
+            estimate: {
+                version: estimate_version,
+                status: "APPROVED"
+            }
+        });
+
+    } catch (error) {
+        if (db && transactionStarted) {
+            try {
+                await db.exec("ROLLBACK;");
+            } catch (rollbackError) {
+                await invalidateAfterRollbackFailure(
+                    db,
+                    "Approve estimate",
+                    rollbackError,
+                    error
+                );
+                return response.status(500).json({
+                    error: "Unable to approve estimate"
+                });
+            }
+            transactionStarted = false;
+        }
+
+        if (error.message && error.message.includes("SQLITE_BUSY")) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
+        }
+
+        console.error("Approve estimate error:", error.message);
+        return response.status(500).json({ error: "Unable to approve estimate" });
+    }
+};
+
+
+const rejectEstimate = async (request, response) => {
+    let db;
+    let transactionStarted = false;
+
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        // Validate request body
+        if (
+            !request.body ||
+            typeof request.body !== "object" ||
+            Array.isArray(request.body)
+        ) {
+            return response.status(400).json({ error: "Invalid request body" });
+        }
+
+        const { estimate_version, rejection_reason } = request.body;
+
+        if (!Number.isInteger(estimate_version) || estimate_version <= 0) {
+            return response.status(400).json({
+                error: "Valid estimate version is required"
+            });
+        }
+
+        db = await initializedb();
+        await db.exec("BEGIN IMMEDIATE;");
+        transactionStarted = true;
+
+        // Step 1: Lookup + ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id, status
+             FROM bookings
+             WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        // Step 2: Status check → 409 if invalid (booking stays ESTIMATE_SUBMITTED)
+        if (booking.status !== "ESTIMATE_SUBMITTED") {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Booking is not in ESTIMATE_SUBMITTED state"
+            });
+        }
+
+        // Step 3: Validate exact estimate version is PENDING → 409 if mismatch
+        const estimate = await db.get(
+            `SELECT * FROM booking_estimates
+             WHERE booking_id = ? AND version = ? AND status = 'PENDING'`,
+            [id, estimate_version]
+        );
+
+        if (!estimate) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Estimate version not found or not pending"
+            });
+        }
+
+        // Step 4: Mark estimate as REJECTED with optimistic guard (booking status unchanged)
+        const rejectResult = await db.run(
+            `UPDATE booking_estimates
+             SET status = 'REJECTED',
+                 responded_at = CURRENT_TIMESTAMP,
+                 rejection_reason = ?
+             WHERE booking_id = ? AND version = ?`,
+            [rejection_reason ? rejection_reason.trim() : null, id, estimate_version]
+        );
+
+        if (rejectResult.changes !== 1) {
+            await db.exec("ROLLBACK;");
+            transactionStarted = false;
+            return response.status(409).json({
+                error: "Estimate was modified by another request"
+            });
+        }
+
+        // Step 5: Status history (same-status workflow event)
+        await db.run(
+            `INSERT INTO booking_status_history
+             (booking_id, from_status, to_status, changed_by, changed_by_role, notes)
+             VALUES (?, 'ESTIMATE_SUBMITTED', 'ESTIMATE_SUBMITTED', ?, 'CUSTOMER', ?)`,
+            [id, userId, `Customer rejected estimate version ${estimate_version}`]
+        );
+
+        await db.exec("COMMIT;");
+        transactionStarted = false;
+
+        return response.status(200).json({
+            message: "Estimate rejected successfully",
+            booking: { booking_id: id, status: "ESTIMATE_SUBMITTED" },
+            estimate: {
+                version: estimate_version,
+                status: "REJECTED",
+                rejection_reason: rejection_reason ? rejection_reason.trim() : null
+            }
+        });
+
+    } catch (error) {
+        if (db && transactionStarted) {
+            try {
+                await db.exec("ROLLBACK;");
+            } catch (rollbackError) {
+                await invalidateAfterRollbackFailure(
+                    db,
+                    "Reject estimate",
+                    rollbackError,
+                    error
+                );
+                return response.status(500).json({
+                    error: "Unable to reject estimate"
+                });
+            }
+            transactionStarted = false;
+        }
+
+        if (error.message && error.message.includes("SQLITE_BUSY")) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
+        }
+
+        console.error("Reject estimate error:", error.message);
+        return response.status(500).json({ error: "Unable to reject estimate" });
+    }
+};
+
+
+const getEstimate = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const db = await initializedb();
+
+        // Verify ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id FROM bookings WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        // Get latest estimate version
+        const estimate = await db.get(
+            `SELECT * FROM booking_estimates
+             WHERE booking_id = ?
+             ORDER BY version DESC
+             LIMIT 1`,
+            [id]
+        );
+
+        return response.status(200).json({
+            message: "Estimate fetched successfully",
+            estimate: estimate || null
+        });
+
+    } catch (err) {
+        console.error("Get estimate error:", err.message);
+        return response.status(500).json({ error: "Unable to fetch estimate" });
+    }
+};
+
+
+const getEstimates = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const db = await initializedb();
+
+        // Verify ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id FROM bookings WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        const estimates = await db.all(
+            `SELECT * FROM booking_estimates
+             WHERE booking_id = ?
+             ORDER BY version ASC`,
+            [id]
+        );
+
+        return response.status(200).json({
+            message: "Estimates fetched successfully",
+            estimates
+        });
+
+    } catch (err) {
+        console.error("Get estimates error:", err.message);
+        return response.status(500).json({ error: "Unable to fetch estimates" });
+    }
+};
+
+
+const getInspection = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const db = await initializedb();
+
+        // Verify ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id FROM bookings WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        const inspection = await db.get(
+            `SELECT * FROM booking_inspections
+             WHERE booking_id = ?
+             ORDER BY version DESC
+             LIMIT 1`,
+            [id]
+        );
+
+        return response.status(200).json({
+            message: "Inspection fetched successfully",
+            inspection: inspection || null
+        });
+
+    } catch (err) {
+        console.error("Get inspection error:", err.message);
+        return response.status(500).json({ error: "Unable to fetch inspection" });
+    }
+};
+
+
+const getHistory = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const db = await initializedb();
+
+        // Verify ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id FROM bookings WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        const history = await db.all(
+            `SELECT * FROM booking_status_history
+             WHERE booking_id = ?
+             ORDER BY changed_at ASC`,
+            [id]
+        );
+
+        return response.status(200).json({
+            message: "Booking history fetched successfully",
+            history
+        });
+
+    } catch (err) {
+        console.error("Get history error:", err.message);
+        return response.status(500).json({ error: "Unable to fetch history" });
+    }
+};
+
+
+const getAssignmentHistory = async (request, response) => {
+    try {
+        const userId = request.user_id;
+        const bookingId = request.params.bookingId;
+
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return response.status(401).json({ error: "Invalid authentication" });
+        }
+
+        if (!/^[1-9]\d*$/.test(bookingId)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const id = Number(bookingId);
+        if (!Number.isSafeInteger(id)) {
+            return response.status(400).json({ error: "Invalid booking ID" });
+        }
+
+        const db = await initializedb();
+
+        // Verify ownership → 404 if not found
+        const booking = await db.get(
+            `SELECT booking_id FROM bookings WHERE booking_id = ? AND user_id = ?`,
+            [id, userId]
+        );
+
+        if (!booking) {
+            return response.status(404).json({ error: "Booking not found" });
+        }
+
+        const history = await db.all(
+            `SELECT * FROM booking_assignment_history
+             WHERE booking_id = ?
+             ORDER BY created_at ASC`,
+            [id]
+        );
+
+        return response.status(200).json({
+            message: "Assignment history fetched successfully",
+            history
+        });
+
+    } catch (err) {
+        console.error("Get assignment history error:", err.message);
+        return response.status(500).json({ error: "Unable to fetch assignment history" });
+    }
+};
+
+
 module.exports = {
-    createBooking, getUserBookings,getBookingById, cancelBooking, rescheduleBooking
+    createBooking,
+    getUserBookings,
+    getBookingById,
+    cancelBooking,
+    rescheduleBooking,
+    approveEstimate,
+    rejectEstimate,
+    getEstimate,
+    getEstimates,
+    getInspection,
+    getHistory,
+    getAssignmentHistory
 };
