@@ -32,10 +32,11 @@ const createUser = async (request, response) => {
     }
 
 
+    const normalizedEmail = email.trim().toLowerCase();
+
     if (!isValidEmail(normalizedEmail)) {
       return response.status(400).send("Invalid email format");
     }
-
     if (! /^\d{10}$/.test(phone)){
       return response.status(400).send("Invalid Mobile Number")
     }

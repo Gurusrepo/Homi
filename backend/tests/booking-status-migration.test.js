@@ -140,6 +140,21 @@ test("migration 011 preserves bookings and dependent foreign keys", async () => 
          (booking_id, user_id, reason_code, reason_details)
          VALUES (77, 10, 'OTHER', 'Test cancellation')`
     );
+    const previousHighWaterMark = 9000;
+    await db.run(
+        `INSERT INTO bookings (
+            booking_id, user_id, service_id, address_id, address_label,
+            street, city, state, pincode, description, preferred_date,
+            preferred_time, booking_base_price
+        ) VALUES (?, 10, 30, 40, 'Home', '1 Test Street', 'Chennai',
+                  'Tamil Nadu', '600001', 'Deleted high booking',
+                  '2030-01-02', '11:00', 250)`,
+        previousHighWaterMark
+    );
+    await db.run(
+        "DELETE FROM bookings WHERE booking_id = ?",
+        previousHighWaterMark
+    );
 
     await migration.up(db);
 
@@ -162,6 +177,17 @@ test("migration 011 preserves bookings and dependent foreign keys", async () => 
         "UPDATE bookings SET status = 'PROVIDER_CONFIRMED' WHERE booking_id = 77"
     );
     assert.equal(updated.changes, 1);
+
+    const nextBooking = await db.run(
+        `INSERT INTO bookings (
+            user_id, service_id, address_id, address_label, street, city,
+            state, pincode, description, preferred_date, preferred_time,
+            booking_base_price
+        ) VALUES (10, 30, 40, 'Home', '1 Test Street', 'Chennai',
+                  'Tamil Nadu', '600001', 'Next booking', '2030-01-03',
+                  '12:00', 250)`
+    );
+    assert.ok(nextBooking.lastID > previousHighWaterMark);
 
     for (const table of [
         "booking_status_history",
