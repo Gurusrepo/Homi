@@ -236,14 +236,7 @@ const forgotPassword = async (request, response) => {
 // Reset Password - Verify OTP and Update Password
 
 const resetPassword = async (request, response) => {
-  let transactionStarted = false;
-  
-  let db 
-
   try {
-
-    db = await initializedb();
-
     const { email, otp, newPassword } = request.body || {};
 
     // Validate input
@@ -281,10 +274,12 @@ const resetPassword = async (request, response) => {
       return response.status(500).send("Server configuration error");
     }
 
-    // Start transaction to prevent simultaneous OTP usage
-    await db.exec("BEGIN IMMEDIATE TRANSACTION");
-    transactionStarted = true;
+    // Hash the new password outside the transaction so the database
+    // connection is not held while bcrypt runs.
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
 
+    // Start transaction to prevent simultaneous OTP usage
+    return await initializedb.withTransaction(async (db, { commit, rollback }) => {
     const resetRecord = await db.get(
       `SELECT pr.user_id, pr.otp_hash, pr.expires_at, pr.attempts
        FROM password_resets pr
@@ -294,8 +289,7 @@ const resetPassword = async (request, response) => {
     );
 
     if (!resetRecord) {
-      await db.exec("COMMIT");
-      transactionStarted = false;
+      await rollback();
 
       return response.status(400).send("Invalid or expired OTP");
     }
@@ -307,8 +301,7 @@ const resetPassword = async (request, response) => {
         [resetRecord.user_id]
       );
 
-      await db.exec("COMMIT");
-      transactionStarted = false;
+      await commit();
 
       return response.status(400).send("OTP has expired");
     }
@@ -320,8 +313,7 @@ const resetPassword = async (request, response) => {
         [resetRecord.user_id]
       );
 
-      await db.exec("COMMIT");
-      transactionStarted = false;
+      await commit();
 
       return response.status(429).send(
         "Maximum OTP attempts reached. Request a new OTP."
@@ -358,8 +350,7 @@ const resetPassword = async (request, response) => {
         );
       }
 
-      await db.exec("COMMIT");
-      transactionStarted = false;
+      await commit();
 
       return response.status(400).send(
         newAttempts >= 5
@@ -367,9 +358,6 @@ const resetPassword = async (request, response) => {
           : "Invalid OTP"
       );
     }
-
-    // Hash new password
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
 
     // Update password
     await db.run(
@@ -383,21 +371,17 @@ const resetPassword = async (request, response) => {
       [resetRecord.user_id]
     );
 
-    await db.exec("COMMIT");
-    transactionStarted = false;
+    await commit();
 
     return response.status(200).send(
       "Password reset successfully"
     );
+    });
 
   } catch (err) {
-    if (transactionStarted && db) {
-  try {
-    await db.exec("ROLLBACK");
-    } catch (rollbackError) {
-    console.error("Rollback error:", rollbackError.message);
+    if (initializedb.isTransactionConflict(err)) {
+      return response.status(503).send("Unable to process, please retry");
     }
-  }
 
     console.error("Reset password error:", err.message);
     return response.status(500).send("Unable to reset password");

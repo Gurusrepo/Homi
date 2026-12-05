@@ -1,28 +1,6 @@
 const initializedb = require("../database/database");
 const createCustomerNotification = require("../services/customerNotificationService");
 
-const invalidateAfterRollbackFailure = async (
-    db,
-    operation,
-    rollbackError,
-    originalError
-) => {
-    console.error(
-        `${operation} rollback failed:`,
-        rollbackError,
-        "Original error:",
-        originalError
-    );
-    try {
-        await initializedb.invalidateConnection(db);
-    } catch (invalidationError) {
-        console.error(
-            `${operation} database connection invalidation failed:`,
-            invalidationError
-        );
-    }
-};
-
 /**
  * Admin booking workflow controller.
  *
@@ -32,9 +10,6 @@ const invalidateAfterRollbackFailure = async (
  */
 
 const assignProvider = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const adminId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -69,10 +44,7 @@ const assignProvider = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         // Step 1: Lookup booking → 404 if not found (admin sees all)
         const booking = await db.get(
             `SELECT booking_id, status, provider_id, user_id
@@ -82,8 +54,7 @@ const assignProvider = async (request, response) => {
         );
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({ error: "Booking not found" });
         }
 
@@ -96,24 +67,21 @@ const assignProvider = async (request, response) => {
         );
 
         if (!provider) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(403).json({
                 error: "Provider not found"
             });
         }
 
         if (provider.role !== "PROVIDER") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(403).json({
                 error: "User is not a provider"
             });
         }
 
         if (provider.is_active !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(403).json({
                 error: "Provider account is not active"
             });
@@ -121,8 +89,7 @@ const assignProvider = async (request, response) => {
 
         // Step 3: Status check → 409 if invalid
         if (booking.status !== "BOOKING_REQUESTED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking is not in BOOKING_REQUESTED state"
             });
@@ -137,8 +104,7 @@ const assignProvider = async (request, response) => {
         );
 
         if (result.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking was modified by another request"
             });
@@ -170,8 +136,7 @@ const assignProvider = async (request, response) => {
             sourceId: assignment.lastID
         });
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+        await commit();
 
         return response.status(200).json({
             message: "Provider assigned successfully",
@@ -181,24 +146,10 @@ const assignProvider = async (request, response) => {
                 provider_id
             }
         });
+        });
 
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-                transactionStarted = false;
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Assign provider",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({ error: "Unable to assign provider" });
-            }
-        }
-
-        if (error.message && error.message.includes("SQLITE_BUSY")) {
+        if (initializedb.isTransactionConflict(error)) {
             return response.status(503).json({
                 error: "Unable to process, please retry"
             });
@@ -210,9 +161,6 @@ const assignProvider = async (request, response) => {
 };
 
 const reviewCancellation = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const adminId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -258,10 +206,7 @@ const reviewCancellation = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         // Step 1: Lookup cancellation → 404 if not found
         const cancellation = await db.get(
             `SELECT cancellation_id, booking_id, review_status
@@ -271,15 +216,13 @@ const reviewCancellation = async (request, response) => {
         );
 
         if (!cancellation) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({ error: "Cancellation not found" });
         }
 
         // Step 2: Check if already reviewed → 409
         if (cancellation.review_status !== "PENDING") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Cancellation already reviewed"
             });
@@ -294,15 +237,13 @@ const reviewCancellation = async (request, response) => {
         );
 
         if (result.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Cancellation was modified by another request"
             });
         }
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+        await commit();
 
         return response.status(200).json({
             message: "Cancellation review recorded successfully",
@@ -313,26 +254,10 @@ const reviewCancellation = async (request, response) => {
                 reviewed_at: new Date().toISOString()
             }
         });
+        });
 
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Review cancellation",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to review cancellation"
-                });
-            }
-            transactionStarted = false;
-        }
-
-        if (error.message && error.message.includes("SQLITE_BUSY")) {
+        if (initializedb.isTransactionConflict(error)) {
             return response.status(503).json({
                 error: "Unable to process, please retry"
             });

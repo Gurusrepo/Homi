@@ -2,6 +2,12 @@ const { open } = require("sqlite");
 const sqlite3 = require("sqlite3");
 const path = require("path");
 const runMigrations = require("./migrationRunner");
+const {
+    runExclusive,
+    withTransaction,
+    isTransactionConflict,
+    getQueueStats
+} = require("./transactionQueue");
 
 const DEFAULT_DB_PATH = path.join(__dirname, "database.db");
 
@@ -55,7 +61,7 @@ let dbPromise = null;
 let connectionInvalidationPromise = null;
 let unavailableError = null;
 
-const initializedb = async () => {
+const getRawConnection = async () => {
     if (unavailableError) {
         throw unavailableError;
     }
@@ -431,7 +437,80 @@ const initializedb = async () => {
     return dbPromise;
 };
 
-const invalidateConnection = async (connection) => {
+let queuedConnection = null;
+
+// Close the cached connection without re-entering the queue. This is only
+// called from a queued task, so no other database operation can be active.
+const performClose = async () => {
+    const cachedPromise = dbPromise;
+    if (!cachedPromise) {
+        return;
+    }
+
+    let connection;
+    try {
+        connection = await cachedPromise;
+    } catch {
+        return;
+    }
+
+    if (dbPromise === cachedPromise) {
+        dbPromise = null;
+    }
+
+    await connection.close();
+};
+
+const createQueuedConnection = () => ({
+    run: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.run(...args);
+            },
+            { label: "write" }
+        ),
+    get: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.get(...args);
+            },
+            { label: "read" }
+        ),
+    all: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.all(...args);
+            },
+            { label: "read" }
+        ),
+    exec: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.exec(...args);
+            },
+            { label: "exec" }
+        ),
+    close: () =>
+        runExclusive(() => performClose(), {
+            label: "close",
+            timeoutMs: 0
+        })
+});
+
+const initializedb = async () => {
+    if (!queuedConnection) {
+        queuedConnection = createQueuedConnection();
+    }
+
+    await getRawConnection();
+    return queuedConnection;
+};
+
+const performInvalidation = async (connection) => {
     if (connectionInvalidationPromise) {
         return connectionInvalidationPromise;
     }
@@ -481,8 +560,38 @@ const invalidateConnection = async (connection) => {
     }
 };
 
+const invalidateConnection = (connection) =>
+    runExclusive(() => performInvalidation(connection), {
+        label: "invalidate"
+    });
+
 initializedb.resolveDatabasePath = resolveDatabasePath;
 initializedb.invalidateConnection = invalidateConnection;
+initializedb.getRawConnection = getRawConnection;
+initializedb.runExclusive = runExclusive;
+initializedb.getQueueStats = getQueueStats;
+initializedb.isTransactionConflict = isTransactionConflict;
+initializedb.withTransaction = (work, options = {}) =>
+    withTransaction(getRawConnection, work, {
+        ...options,
+        onRollbackFailure: async (db, rollbackError, originalError) => {
+            console.error(
+                "Transaction rollback failed:",
+                rollbackError,
+                "Original error:",
+                originalError
+            );
+
+            try {
+                await performInvalidation(db);
+            } catch (invalidationError) {
+                console.error(
+                    "Database connection invalidation failed:",
+                    invalidationError
+                );
+            }
+        }
+    });
 
 module.exports = initializedb;
 

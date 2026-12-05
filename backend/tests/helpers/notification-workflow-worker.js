@@ -1045,7 +1045,7 @@ const rollbackFailureInvalidatesConnection = async () => {
     const addressId = await createAddress(customer);
     await rejectNotificationWrites();
 
-    const poisonedConnection = db;
+    const poisonedConnection = await initializedb.getRawConnection();
     const originalExec = poisonedConnection.exec.bind(poisonedConnection);
     poisonedConnection.exec = async (statement, ...parameters) => {
         if (
@@ -1073,7 +1073,8 @@ const rollbackFailureInvalidatesConnection = async () => {
     );
 
     db = await initializedb();
-    assert.notEqual(db, poisonedConnection);
+    const replacementConnection = await initializedb.getRawConnection();
+    assert.notEqual(replacementConnection, poisonedConnection);
     assert.equal(
         (await db.get(
             "SELECT COUNT(*) AS count FROM bookings WHERE user_id = ?",

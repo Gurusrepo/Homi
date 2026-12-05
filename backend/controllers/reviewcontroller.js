@@ -2,32 +2,7 @@ const initializedb = require("../database/database");
 
 const COMMENT_MAX_LENGTH = 600;
 
-const invalidateAfterRollbackFailure = async (
-    db,
-    operation,
-    rollbackError,
-    originalError
-) => {
-    console.error(
-        `${operation} rollback failed:`,
-        rollbackError,
-        "Original error:",
-        originalError
-    );
-    try {
-        await initializedb.invalidateConnection(db);
-    } catch (invalidationError) {
-        console.error(
-            `${operation} database connection invalidation failed:`,
-            invalidationError
-        );
-    }
-};
-
 const submitReview = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const userId = request.user_id;
 
@@ -92,11 +67,8 @@ const submitReview = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
-        const booking = await db.get(
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
+            const booking = await db.get(
             `SELECT booking_id, status
              FROM bookings
              WHERE booking_id = ? AND user_id = ?`,
@@ -104,16 +76,14 @@ const submitReview = async (request, response) => {
         );
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({
                 error: "Booking not found"
             });
         }
 
         if (booking.status !== "COMPLETED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Only completed bookings can be reviewed"
             });
@@ -127,8 +97,7 @@ const submitReview = async (request, response) => {
         );
 
         if (existingReview) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Review already submitted for this booking"
             });
@@ -153,29 +122,18 @@ const submitReview = async (request, response) => {
             [insertResult.lastID]
         );
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+            await commit();
 
-        return response.status(201).json({
-            message: "Review submitted successfully",
-            review
+            return response.status(201).json({
+                message: "Review submitted successfully",
+                review
+            });
         });
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-                transactionStarted = false;
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Review submission",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to submit review"
-                });
-            }
+        if (initializedb.isTransactionConflict(error)) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
         }
 
         if (
@@ -186,12 +144,6 @@ const submitReview = async (request, response) => {
         ) {
             return response.status(409).json({
                 error: "Review already submitted for this booking"
-            });
-        }
-
-        if (error.message && error.message.includes("SQLITE_BUSY")) {
-            return response.status(503).json({
-                error: "Unable to process, please retry"
             });
         }
 
