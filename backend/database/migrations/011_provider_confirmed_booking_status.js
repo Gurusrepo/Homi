@@ -10,6 +10,13 @@ const migration = {
             await db.exec("BEGIN IMMEDIATE;");
             transactionStarted = true;
 
+            const previousBookingSequence = await db.get(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'bookings'"
+            );
+            const previousHighWaterMark = previousBookingSequence
+                ? previousBookingSequence.seq
+                : 0;
+
             await db.exec(`
                 CREATE TABLE bookings_new (
                     booking_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +82,27 @@ const migration = {
 
             await db.exec("DROP TABLE bookings;");
             await db.exec("ALTER TABLE bookings_new RENAME TO bookings;");
+
+            const rebuiltBookingSequence = await db.get(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'bookings'"
+            );
+            const rebuiltHighWaterMark = rebuiltBookingSequence
+                ? rebuiltBookingSequence.seq
+                : 0;
+
+            if (previousHighWaterMark > rebuiltHighWaterMark) {
+                const updateResult = await db.run(
+                    "UPDATE sqlite_sequence SET seq = ? WHERE name = 'bookings'",
+                    previousHighWaterMark
+                );
+
+                if (updateResult.changes === 0) {
+                    await db.run(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('bookings', ?)",
+                        previousHighWaterMark
+                    );
+                }
+            }
 
             await db.exec(`
                 CREATE INDEX IF NOT EXISTS idx_bookings_user_id
