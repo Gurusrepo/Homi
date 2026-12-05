@@ -13,6 +13,10 @@ const workerPaths = {
     "notification-workflow-worker.js": path.join(
         __dirname,
         "notification-workflow-worker.js"
+    ),
+    "review-workflow-worker.js": path.join(
+        __dirname,
+        "review-workflow-worker.js"
     )
 };
 const realDatabasePath = path.join(backendRoot, "database", "database.db");

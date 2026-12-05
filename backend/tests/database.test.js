@@ -59,6 +59,7 @@ test("initializes the configured temporary database", async () => {
         "booking_assignment_history",
         "customer_notifications",
         "booking_reschedule_history",
+        "booking_reviews",
         "schema_migrations"
     ]) {
         assert.ok(tables.includes(table), `expected table ${table}`);
@@ -68,7 +69,7 @@ test("initializes the configured temporary database", async () => {
         await db.all("SELECT version FROM schema_migrations ORDER BY version")
     ).map((row) => row.version);
 
-    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 });
 
 test("booking_estimates has rejection_reason column and existing schema intact", async () => {

@@ -23,7 +23,8 @@ const runMigrations = async (db) => {
             require("./migrations/009_booking_assignment_history"),
             require("./migrations/010_booking_estimate_rejection_reason"),
             require("./migrations/011_provider_confirmed_booking_status"),
-            require("./migrations/012_customer_notifications")
+            require("./migrations/012_customer_notifications"),
+            require("./migrations/013_booking_reviews")
         ];
 
         for (const migration of migrations) {

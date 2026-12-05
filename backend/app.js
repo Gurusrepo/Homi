@@ -11,6 +11,8 @@ const bookingroutes = require("./routes/bookingroutes");
 const providerbookings = require("./routes/providerbookings");
 const adminbookings = require("./routes/adminbookings");
 const notificationroutes = require("./routes/notificationroutes");
+const reviewroutes = require("./routes/reviewroutes");
+const providerreviewroutes = require("./routes/providerreviewroutes");
 const notFound = require("./middleware/notFound");
 const errorHandler = require("./middleware/errorHandler");
 
@@ -23,8 +25,15 @@ app.use("/", serviceroutes);
 app.use("/api/bookings", bookingroutes);
 app.use("/bookings", bookingroutes);
 
+// Customer booking reviews
+app.use("/api/reviews", reviewroutes);
+app.use("/reviews", reviewroutes);
+
 // Provider booking workflow (partner app backend)
 app.use("/provider/bookings", providerbookings);
+
+// Partner review read access
+app.use("/provider/reviews", providerreviewroutes);
 
 // Admin booking operations (backend-only, no frontend)
 app.use("/admin/bookings", adminbookings);
