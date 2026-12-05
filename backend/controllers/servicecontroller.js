@@ -35,7 +35,7 @@ const getServiceOfCategory =  async(request, response) => {
         }
 
         const serviceQuery = `
-                              SELECT  service_name, base_price , description
+                              SELECT  service_id, service_name, base_price , description
                               FROM services 
                               WHERE category_id = ? and is_active = 1 
                               ORDER BY  service_name `
@@ -54,4 +54,72 @@ const getServiceOfCategory =  async(request, response) => {
 }
 
 
-module.exports = { getCategories , getServiceOfCategory};
+const searchServices = async (request, response) => {
+    try {
+        const db = await initializedb();
+
+        const searchQuery = request.query.q;
+
+        // Validate search input
+        if (typeof searchQuery !== "string" || !searchQuery.trim()) {
+            return response.status(400).json({
+                error: "Search query is required"
+            });
+        }
+
+        // Convert query into individual words
+        const searchTerms = searchQuery.trim().toLowerCase().split(/\s+/);
+
+        // Search each word across service name, description and category
+        const searchConditions = searchTerms.map(() => `
+            (
+                LOWER(s.service_name) LIKE ?
+                OR LOWER(s.description) LIKE ?
+                OR LOWER(sc.category_name) LIKE ?
+            )
+        `).join(" OR ");
+
+        const searchQuerySQL = `
+            SELECT
+                s.service_id,
+                s.service_name,
+                s.description,
+                s.base_price,
+                s.category_id,
+                sc.category_name
+            FROM services s
+            INNER JOIN service_categories sc
+                ON s.category_id = sc.category_id
+            WHERE
+                s.is_active = 1
+                AND sc.is_active = 1
+                AND (${searchConditions})
+            ORDER BY s.service_name
+            LIMIT 10;
+        `;
+
+        // Prepare values for parameterized SQL query
+        const searchParams = [];
+
+        for (const term of searchTerms) {
+            const keyword = `%${term}%`;
+
+            searchParams.push(keyword, keyword, keyword);
+        }
+
+        const services = await db.all(searchQuerySQL, searchParams);
+
+        return response.status(200).json(services);
+
+    } catch (error) {
+        console.error("Error searching services:", error.message);
+
+        return response.status(500).json({
+            error: "Internal server error"
+        });
+    }
+};
+
+
+
+module.exports = { getCategories , getServiceOfCategory, searchServices};

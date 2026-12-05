@@ -1,43 +1,46 @@
-
-const express  = require("express"); 
+const express = require("express");
 require("dotenv").config();
-const app = express()
+
+const app = express();
 app.use(express.json());
 
-const initializedb = require("./database/database")
-const userroutes = require("./routes/userroutes")
-const serviceroutes = require("./routes/serviceroutes")
-const addressroutes = require("./routes/addressroutes")
+const userroutes = require("./routes/userroutes");
+const serviceroutes = require("./routes/serviceroutes");
+const addressroutes = require("./routes/addressroutes");
+const bookingroutes = require("./routes/bookingroutes");
+const providerbookings = require("./routes/providerbookings");
+const adminbookings = require("./routes/adminbookings");
+const notificationroutes = require("./routes/notificationroutes");
+const reviewroutes = require("./routes/reviewroutes");
+const providerreviewroutes = require("./routes/providerreviewroutes");
+const notFound = require("./middleware/notFound");
+const errorHandler = require("./middleware/errorHandler");
 
+app.use("/useraddress", addressroutes);
+app.use("/users", userroutes);
+app.use("/", serviceroutes);
 
-app.use("/address", addressroutes)
-app.use("/users",userroutes)
-app.use("/",serviceroutes)
+// The Vite dev proxy strips the /api prefix, so the same router is mounted
+// at both paths to keep the frontend and direct API clients working.
+app.use("/api/bookings", bookingroutes);
+app.use("/bookings", bookingroutes);
 
+// Customer booking reviews
+app.use("/api/reviews", reviewroutes);
+app.use("/reviews", reviewroutes);
 
-const startServer = async () => {
-    try {
+// Provider booking workflow (partner app backend)
+app.use("/provider/bookings", providerbookings);
 
-        await initializedb();
-        
-        app.listen(3000, () => {
-            console.log("Server is running at http://localhost:3000/");
-        });
-    } 
-    catch (err) {
-        console.error("Starting server error:");
-        console.error(err.stack || err);
-        process.exit(1);
-    }
-};
+// Partner review read access
+app.use("/provider/reviews", providerreviewroutes);
 
-startServer();
+// Admin booking operations (backend-only, no frontend)
+app.use("/admin/bookings", adminbookings);
 
+app.use("/notifications", notificationroutes);
 
-module.exports = app ;
+app.use(notFound);
+app.use(errorHandler);
 
-
-
-
-
-
+module.exports = app;
