@@ -1,7 +1,7 @@
 const express = require("express");
 const route = express.Router();
 
-const AuthenticateUser = require("../middleware/authentication");
+const AuthenticateCustomer = require("../middleware/authCustomer");
 
 const {
     createBooking,
@@ -19,39 +19,39 @@ const {
 } = require("../controllers/bookingcontroller");
 
 // Create booking
-route.post("/", AuthenticateUser, createBooking);
+route.post("/", AuthenticateCustomer, createBooking);
 
 // Get customer's bookings
-route.get("/", AuthenticateUser, getUserBookings);
+route.get("/", AuthenticateCustomer, getUserBookings);
 
 // Cancel customer's booking
-route.patch("/:bookingId/cancel", AuthenticateUser, cancelBooking);
+route.patch("/:bookingId/cancel", AuthenticateCustomer, cancelBooking);
 
 // Get booking by ID
-route.get("/:bookingId", AuthenticateUser, getBookingById);
+route.get("/:bookingId", AuthenticateCustomer, getBookingById);
 
 // reschedule booking
-route.patch("/:bookingId/reschedule", AuthenticateUser, rescheduleBooking);
+route.patch("/:bookingId/reschedule", AuthenticateCustomer, rescheduleBooking);
 
 // Customer estimate approval
-route.patch("/:bookingId/estimate/approve", AuthenticateUser, approveEstimate);
+route.patch("/:bookingId/estimate/approve", AuthenticateCustomer, approveEstimate);
 
 // Customer estimate rejection
-route.patch("/:bookingId/estimate/reject", AuthenticateUser, rejectEstimate);
+route.patch("/:bookingId/estimate/reject", AuthenticateCustomer, rejectEstimate);
 
 // Get latest estimate (read-only)
-route.get("/:bookingId/estimate", AuthenticateUser, getEstimate);
+route.get("/:bookingId/estimate", AuthenticateCustomer, getEstimate);
 
 // Get all estimate versions (read-only)
-route.get("/:bookingId/estimates", AuthenticateUser, getEstimates);
+route.get("/:bookingId/estimates", AuthenticateCustomer, getEstimates);
 
 // Get inspection details (read-only)
-route.get("/:bookingId/inspection", AuthenticateUser, getInspection);
+route.get("/:bookingId/inspection", AuthenticateCustomer, getInspection);
 
 // Get booking status history (read-only)
-route.get("/:bookingId/history", AuthenticateUser, getHistory);
+route.get("/:bookingId/history", AuthenticateCustomer, getHistory);
 
 // Get booking assignment history (read-only)
-route.get("/:bookingId/assignment-history", AuthenticateUser, getAssignmentHistory);
+route.get("/:bookingId/assignment-history", AuthenticateCustomer, getAssignmentHistory);
 
 module.exports = route;

@@ -102,14 +102,21 @@ const loginUser = async (request, response) => {
          return response.status(400).send("Valid Username and password are required")
     }
 
-    const getUserQuery = `SELECT user_id, password
+    const getUserQuery = `SELECT user_id, password, is_active
                             FROM users
                             WHERE user_name = ?`;
 
     const getUser = await db.get(getUserQuery, [user_name.trim()]);
 
+    // Compare the password even for inactive accounts so the response does
+    // not reveal whether the account exists but is deactivated.
+    const passwordMatches = getUser
+      ? await bcrypt.compare(password, getUser.password)
+      : false;
+
     if (!getUser ||
-        !(await bcrypt.compare(password, getUser.password))
+        Number(getUser.is_active) !== 1 ||
+        !passwordMatches
       ) {
         return response.status(401).send("Invalid username or password");
     }

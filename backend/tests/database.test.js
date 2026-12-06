@@ -16,7 +16,8 @@ process.env.DATABASE_PATH = TEST_DB_PATH;
 const sha256 = (filePath) =>
     crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 
-const realDbHashBefore = sha256(REAL_DB_PATH);
+const realDatabaseExists = fs.existsSync(REAL_DB_PATH);
+const realDbHashBefore = realDatabaseExists ? sha256(REAL_DB_PATH) : null;
 
 const initializedb = require("../database/database");
 let primaryDb = null;
@@ -182,6 +183,11 @@ test("re-initialization does not advance AUTOINCREMENT ids", async () => {
     }
 });
 
-test("real database is byte-identical after test initialization", () => {
+test("real database is byte-identical after test initialization", (t) => {
+    if (!realDatabaseExists) {
+        t.skip("real database is absent");
+        return;
+    }
+
     assert.equal(sha256(REAL_DB_PATH), realDbHashBefore);
 });

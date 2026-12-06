@@ -41,35 +41,38 @@ describe("HTTP surface", () => {
         });
     });
 
-    // The authentication middleware currently answers 400 when the
-    // Authorization header is missing. These assertions prove the booking
-    // router is reached, not that the request 404s.
+    // Missing credentials are authentication failures. These assertions prove
+    // the booking router is reached, not that the request 404s.
     test("GET /api/bookings reaches the booking router", async () => {
         const response = await fetch(`${baseUrl}/api/bookings`);
 
-        assert.equal(response.status, 400);
-        assert.equal(await response.text(), "Bad Request");
+        assert.equal(response.status, 401);
+        assert.equal(
+            response.headers.get("www-authenticate"),
+            'Bearer realm="homi"'
+        );
+        assert.deepEqual(await response.json(), { error: "Unauthorized" });
     });
 
     test("GET /bookings reaches the booking router (proxy compatibility)", async () => {
         const response = await fetch(`${baseUrl}/bookings`);
 
-        assert.equal(response.status, 400);
-        assert.equal(await response.text(), "Bad Request");
+        assert.equal(response.status, 401);
+        assert.deepEqual(await response.json(), { error: "Unauthorized" });
     });
 
     test("POST /bookings reaches the create booking route", async () => {
         const response = await fetch(`${baseUrl}/bookings`, { method: "POST" });
 
-        assert.equal(response.status, 400);
-        assert.equal(await response.text(), "Bad Request");
+        assert.equal(response.status, 401);
+        assert.deepEqual(await response.json(), { error: "Unauthorized" });
     });
 
     test("GET /bookings/:bookingId reaches the booking lookup route", async () => {
         const response = await fetch(`${baseUrl}/bookings/1`);
 
-        assert.equal(response.status, 400);
-        assert.equal(await response.text(), "Bad Request");
+        assert.equal(response.status, 401);
+        assert.deepEqual(await response.json(), { error: "Unauthorized" });
     });
 
     test("unknown routes return a JSON 404", async () => {

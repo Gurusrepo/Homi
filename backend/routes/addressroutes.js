@@ -1,7 +1,7 @@
 const express = require("express");
 const route = express.Router();
 
-const AuthenticateUser = require("../middleware/authentication");
+const AuthenticateCustomer = require("../middleware/authCustomer");
 
 const {
   createAddress,
@@ -11,14 +11,14 @@ const {
   deleteAddress,
 } = require("../controllers/addresscontroller");
 
-route.post("/", AuthenticateUser, createAddress);
+route.post("/", AuthenticateCustomer, createAddress);
 
-route.get("/", AuthenticateUser, getAddresses);
+route.get("/", AuthenticateCustomer, getAddresses);
 
-route.get("/:addressId", AuthenticateUser, getAddress);
+route.get("/:addressId", AuthenticateCustomer, getAddress);
 
-route.patch("/:addressId", AuthenticateUser, updateAddress);
+route.patch("/:addressId", AuthenticateCustomer, updateAddress);
 
-route.delete("/:addressId", AuthenticateUser, deleteAddress);
+route.delete("/:addressId", AuthenticateCustomer, deleteAddress);
 
 module.exports = route;

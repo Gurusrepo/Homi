@@ -171,7 +171,7 @@ const customerApiAndOwnership = async () => {
     const provider = await createAccount("PROVIDER");
     const admin = await createAccount("ADMIN");
 
-    expectStatus(await request("/bookings"), 400);
+    expectStatus(await request("/bookings"), 401);
     expectStatus(await request("/bookings", { token: "invalid-token" }), 401);
 
     const bookingId = await createBooking(customer);
@@ -228,7 +228,7 @@ const adminAssignment = async () => {
     );
     expectStatus(
         await request("/provider/bookings", { token: inactiveProvider.token }),
-        403
+        401
     );
     expectStatus(
         await assignBooking(bookingId, admin, {
