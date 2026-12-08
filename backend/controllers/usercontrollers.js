@@ -5,6 +5,8 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");  // built-in module
 const nodemailer = require("nodemailer"); // mail otp verification
 
+const emailChangeService = require("../services/emailChangeService");
+
 // Email validation
 const isValidEmail = (email) =>
   /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -72,7 +74,8 @@ const createUser = async (request, response) => {
     }
 
      else if (
-      err.message.includes("SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email")
+      err.message.includes("SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email") ||
+      err.message.includes("ux_users_email_lower")
     ) {
       return response.status(409).send("Email Already Exits");
     }
@@ -372,6 +375,16 @@ const resetPassword = async (request, response) => {
       [hashedPassword, resetRecord.user_id]
     );
 
+    // A password reset proves the previous credential should no longer be
+    // trusted. Any pending address change dies with it, together with its
+    // queued verification code. This runs inside the same transaction so the
+    // reset and the invalidation commit or roll back together.
+    await emailChangeService.invalidatePendingEmailChanges(
+      db,
+      resetRecord.user_id,
+      "password_reset"
+    );
+
     // OTP can never be reused
     await db.run(
       `DELETE FROM password_resets WHERE user_id = ?`,
@@ -438,10 +451,11 @@ const updateUser = async (request, response) => {
       return response.status(400).send("Invalid request body");
     }
 
+    // Email is intentionally excluded: address changes require the verified
+    // email-change workflow so a stolen session cannot redirect the account.
     const allowedFields = [
       "name",
       "user_name",
-      "email",
       "phone",
     ];
 
@@ -467,16 +481,7 @@ const updateUser = async (request, response) => {
 
       const normalizedValue = value.trim();
 
-      if (key === "email") {
-        const normalizedEmail = normalizedValue.toLowerCase();
-
-        if (!isValidEmail(normalizedEmail)) {
-          return response.status(400).send("Invalid email format");
-        }
-
-        updates.email = normalizedEmail;
-      } 
-      else if (key === "phone") {
+      if (key === "phone") {
         if (!/^\d{10}$/.test(normalizedValue)) {
           return response.status(400).send("Invalid mobile number");
         }
@@ -513,12 +518,73 @@ const updateUser = async (request, response) => {
       return response.status(409).send("Username already exists");
     }
 
-    if (err.message.includes("UNIQUE constraint failed: users.email")) {
+    // The case-insensitive index reports itself by name, while the legacy
+    // column constraint reports users.email. Both mean "address taken".
+    if (
+      err.message.includes("UNIQUE constraint failed: users.email") ||
+      err.message.includes("ux_users_email_lower")
+    ) {
       return response.status(409).send("Email already exists");
     }
 
     console.error("Patch profile error:", err.message);
     return response.status(500).send("Unable to update profile");
+  }
+};
+
+
+// Email change workflow (current password + verification of the new address)
+
+const requestEmailChange = async (request, response) => {
+  try {
+    const result = await emailChangeService.requestEmailChange(
+      request.user_id,
+      request.body || {}
+    );
+
+    if (typeof result.retryAfterSeconds === "number") {
+      response.set("Retry-After", String(result.retryAfterSeconds));
+    }
+
+    return response.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Request email change error:", err.message);
+    return response
+      .status(500)
+      .json({ message: "Unable to process email change request" });
+  }
+};
+
+const verifyEmailChange = async (request, response) => {
+  try {
+    const result = await emailChangeService.verifyEmailChange(
+      request.user_id,
+      request.body || {}
+    );
+
+    if (typeof result.retryAfterSeconds === "number") {
+      response.set("Retry-After", String(result.retryAfterSeconds));
+    }
+
+    return response.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Verify email change error:", err.message);
+    return response
+      .status(500)
+      .json({ message: "Unable to verify email change" });
+  }
+};
+
+const cancelEmailChange = async (request, response) => {
+  try {
+    const result = await emailChangeService.cancelEmailChange(request.user_id);
+
+    return response.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Cancel email change error:", err.message);
+    return response
+      .status(500)
+      .json({ message: "Unable to cancel email change" });
   }
 };
 
@@ -529,5 +595,8 @@ module.exports = {
   loginUser,
   updateUser,
   forgotPassword,
-  resetPassword
+  resetPassword,
+  requestEmailChange,
+  verifyEmailChange,
+  cancelEmailChange
 };

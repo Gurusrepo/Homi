@@ -21,13 +21,18 @@ const workerPaths = {
     "auth-workflow-worker.js": path.join(
         __dirname,
         "auth-workflow-worker.js"
+    ),
+    "email-change-workflow-worker.js": path.join(
+        __dirname,
+        "email-change-workflow-worker.js"
     )
 };
 const realDatabasePath = path.join(backendRoot, "database", "database.db");
 
 const runIsolatedScenario = async (
     scenario,
-    workerName = "booking-workflow-worker.js"
+    workerName = "booking-workflow-worker.js",
+    envOverrides = {}
 ) => {
     const configuredRoot = process.env.HOMI_TEST_TEMP_ROOT;
     if (!configuredRoot) {
@@ -56,9 +61,20 @@ const runIsolatedScenario = async (
 
         const childEnv = {
             ...process.env,
+            ...envOverrides,
             NODE_ENV: "test",
             DATABASE_PATH: databasePath,
             JWT_SECRET: crypto.randomBytes(32).toString("hex"),
+            OTP_SECRET: crypto.randomBytes(32).toString("hex"),
+            EMAIL_USER: "homi-tests@example.test",
+            EMAIL_PASS: "homi-test-email-password",
+            EMAIL_CHANGE_COOLDOWN_SECONDS: "0",
+            EMAIL_CHANGE_MAX_PER_HOUR: "100",
+            HOMI_EMAIL_TRANSPORT: "capture",
+            HOMI_EMAIL_CAPTURE_FILE: path.join(
+                scenarioDirectory,
+                "captured-emails.ndjson"
+            ),
             HOMI_SCENARIO_TEMP_ROOT: scenarioDirectory
         };
 
