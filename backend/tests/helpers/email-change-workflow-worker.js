@@ -1253,10 +1253,26 @@ const passwordResetInvalidatesEmailChange = async () => {
     assert.equal(otherOtpAfter.status, "PENDING");
     assert.ok(otherOtpAfter.body_ciphertext);
 
-    // The invalidated code can no longer be verified.
+    // The password reset revokes the JWT issued before it.
+    const revokedProfile = await request("/users/profile", {
+        token: user.token
+    });
+    assert.equal(revokedProfile.status, 401);
+
+    const relogin = expectStatus(
+        await request("/users/login", {
+            method: "POST",
+            body: { user_name: user.username, password: newPassword }
+        }),
+        200
+    );
+    assert.equal(typeof relogin.token, "string");
+
+    // The invalidated code can no longer be verified, even with the fresh
+    // token issued after the reset.
     const staleVerify = await request("/users/email-change/verify", {
         method: "POST",
-        token: user.token,
+        token: relogin.token,
         body: { new_email: target, otp: "000000" }
     });
     assert.equal(staleVerify.status, 400);
@@ -1269,18 +1285,10 @@ const passwordResetInvalidatesEmailChange = async () => {
     assert.equal(resetRow, undefined, "reset OTP must be consumed");
 
     const profile = expectStatus(
-        await request("/users/profile", { token: user.token }),
+        await request("/users/profile", { token: relogin.token }),
         200
     );
     assert.equal(profile.email, user.email, "email change never completed");
-
-    expectStatus(
-        await request("/users/login", {
-            method: "POST",
-            body: { user_name: user.username, password: newPassword }
-        }),
-        200
-    );
 
     const oldPassword = await request("/users/login", {
         method: "POST",

@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const path = require("node:path");
 const jwt = require("jsonwebtoken");
 const assertSafeDatabasePath = require("./database-path-safety");
@@ -76,6 +77,7 @@ const expectUnauthorized = (response) => {
 const createAccount = async (role = "CUSTOMER") => {
     accountSequence += 1;
     const username = `auth_${process.pid}_${accountSequence}`;
+    const email = `${username}@example.test`;
     const password = "HomiTestPassword123";
 
     const registration = await request("/users/register", {
@@ -83,7 +85,7 @@ const createAccount = async (role = "CUSTOMER") => {
         body: {
             name: `Auth ${role}`,
             user_name: username,
-            email: `${username}@example.test`,
+            email,
             password,
             phone: String(9000000000 + accountSequence)
         }
@@ -114,6 +116,7 @@ const createAccount = async (role = "CUSTOMER") => {
         id: user.user_id,
         token: loginBody.token,
         username,
+        email,
         password
     };
 };
@@ -127,6 +130,50 @@ const deactivate = async (user) => {
 
 const deleteAccount = async (user) => {
     await db.run("DELETE FROM users WHERE user_id = ?", [user.id]);
+};
+
+const readTokenVersion = async (userId) => {
+    const row = await db.get(
+        "SELECT token_version FROM users WHERE user_id = ?",
+        [userId]
+    );
+    return row ? row.token_version : null;
+};
+
+// Seed the one-time record the reset route expects, using the same keyed
+// hash format that forgotPassword produces. This keeps the reset flow on the
+// real HTTP route without opening an SMTP connection.
+const seedPasswordReset = async (userId, otp) => {
+    const now = Date.now();
+    const otpHash = crypto
+        .createHmac("sha256", process.env.OTP_SECRET)
+        .update(otp)
+        .digest("hex");
+
+    await db.run(
+        `INSERT INTO password_resets
+            (user_id, otp_hash, expires_at, attempts, created_at)
+         VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+            otp_hash = excluded.otp_hash,
+            expires_at = excluded.expires_at,
+            attempts = 0,
+            created_at = excluded.created_at`,
+        [userId, otpHash, now + 10 * 60 * 1000, now]
+    );
+};
+
+const resetPassword = async (user, otp, newPassword) => {
+    await seedPasswordReset(user.id, otp);
+
+    return request("/users/reset-password", {
+        method: "POST",
+        body: {
+            email: user.email,
+            otp,
+            newPassword
+        }
+    });
 };
 
 const createAddress = async (customer) => {
@@ -479,11 +526,357 @@ const ownershipAndConcurrency = async () => {
     }
 };
 
+const passwordResetRevokesTokens = async () => {
+    const customer = await createAccount();
+    const provider = await createAccount("PROVIDER");
+    const admin = await createAccount("ADMIN");
+    const otherCustomer = await createAccount();
+    const newPassword = "RevokedPassword123";
+
+    // Every login carries the account's current token version.
+    for (const account of [customer, provider, admin, otherCustomer]) {
+        assert.equal(jwt.decode(account.token).token_version, 0);
+        assert.equal(await readTokenVersion(account.id), 0);
+    }
+
+    expectStatus(
+        await request("/users/profile", { token: customer.token }),
+        200
+    );
+    expectStatus(
+        await request("/provider/bookings", { token: provider.token }),
+        200
+    );
+    expectStatus(
+        await request("/admin/bookings", { token: admin.token }),
+        200
+    );
+
+    const reset = await resetPassword(customer, "135790", newPassword);
+    assert.equal(reset.status, 200);
+    assert.equal(reset.body, "Password reset successfully");
+    assert.equal(await readTokenVersion(customer.id), 1);
+
+    // The customer's pre-reset token is rejected on every customer surface.
+    for (const route of [
+        "/users/profile",
+        "/useraddress",
+        "/bookings",
+        "/notifications",
+        "/reviews"
+    ]) {
+        expectUnauthorized(await request(route, { token: customer.token }));
+    }
+
+    // Partner, Admin and other-customer sessions are untouched.
+    expectStatus(
+        await request("/provider/bookings", { token: provider.token }),
+        200
+    );
+    expectStatus(
+        await request("/admin/bookings", { token: admin.token }),
+        200
+    );
+    expectStatus(
+        await request("/users/profile", { token: otherCustomer.token }),
+        200
+    );
+    assert.equal(await readTokenVersion(provider.id), 0);
+    assert.equal(await readTokenVersion(admin.id), 0);
+    assert.equal(await readTokenVersion(otherCustomer.id), 0);
+
+    // The old password no longer logs in; the new password issues a token
+    // that is accepted immediately.
+    const oldPasswordLogin = await request("/users/login", {
+        method: "POST",
+        body: {
+            user_name: customer.username,
+            password: customer.password
+        }
+    });
+    assert.equal(oldPasswordLogin.status, 401);
+
+    const newLogin = expectStatus(
+        await request("/users/login", {
+            method: "POST",
+            body: {
+                user_name: customer.username,
+                password: newPassword
+            }
+        }),
+        200
+    );
+    assert.equal(jwt.decode(newLogin.token).token_version, 1);
+    expectStatus(
+        await request("/users/profile", { token: newLogin.token }),
+        200
+    );
+
+    // Partner and Admin resets revoke their tokens on their own surfaces.
+    for (const [account, route, otp] of [
+        [provider, "/provider/bookings", "246802"],
+        [admin, "/admin/bookings", "357913"]
+    ]) {
+        const roleReset = await resetPassword(
+            account,
+            otp,
+            "RolePassword123"
+        );
+        assert.equal(roleReset.status, 200);
+        expectUnauthorized(await request(route, { token: account.token }));
+        assert.equal(await readTokenVersion(account.id), 1);
+
+        const relogin = expectStatus(
+            await request("/users/login", {
+                method: "POST",
+                body: {
+                    user_name: account.username,
+                    password: "RolePassword123"
+                }
+            }),
+            200
+        );
+        assert.equal(jwt.decode(relogin.token).token_version, 1);
+        expectStatus(await request(route, { token: relogin.token }), 200);
+    }
+
+    // The unrelated customer's token still works after both role resets.
+    expectStatus(
+        await request("/users/profile", { token: otherCustomer.token }),
+        200
+    );
+};
+
+const tokenVersionClaimValidation = async () => {
+    const customer = await createAccount();
+    const secret = process.env.JWT_SECRET;
+
+    // Tokens issued before token versioning are treated as version 0.
+    const legacy = jwt.sign({ user_id: customer.id }, secret);
+    expectStatus(
+        await request("/users/profile", { token: legacy }),
+        200
+    );
+
+    const explicitZero = jwt.sign(
+        { user_id: customer.id, token_version: 0 },
+        secret
+    );
+    expectStatus(
+        await request("/users/profile", { token: explicitZero }),
+        200
+    );
+
+    // Malformed versions are rejected rather than coerced.
+    for (const tokenVersion of [
+        "0",
+        -1,
+        1.5,
+        null,
+        Number.MAX_SAFE_INTEGER + 1
+    ]) {
+        const token = jwt.sign(
+            { user_id: customer.id, token_version: tokenVersion },
+            secret
+        );
+        expectUnauthorized(await request("/users/profile", { token }));
+    }
+
+    // A version the account has not reached is rejected.
+    const future = jwt.sign(
+        { user_id: customer.id, token_version: 1 },
+        secret
+    );
+    expectUnauthorized(await request("/users/profile", { token: future }));
+
+    // After a reset, version 0 tokens (legacy or explicit) are revoked while
+    // version 1 tokens are accepted.
+    const newPassword = "ClaimPassword123";
+    assert.equal(
+        (await resetPassword(customer, "135791", newPassword)).status,
+        200
+    );
+
+    expectUnauthorized(await request("/users/profile", { token: legacy }));
+    expectUnauthorized(
+        await request("/users/profile", { token: explicitZero })
+    );
+
+    const current = jwt.sign(
+        { user_id: customer.id, token_version: 1 },
+        secret
+    );
+    expectStatus(
+        await request("/users/profile", { token: current }),
+        200
+    );
+
+    // A missing user_id remains rejected regardless of version.
+    expectUnauthorized(
+        await request("/users/profile", {
+            token: jwt.sign({ token_version: 1 }, secret)
+        })
+    );
+};
+
+const resetRollbackPreservesTokens = async () => {
+    const customer = await createAccount();
+    const newPassword = "RollbackTokenPassword123";
+    const otp = "864209";
+
+    expectStatus(
+        await request("/users/profile", { token: customer.token }),
+        200
+    );
+    assert.equal(await readTokenVersion(customer.id), 0);
+
+    await seedPasswordReset(customer.id, otp);
+
+    await db.exec(`
+        CREATE TRIGGER users_block_password_reset
+        BEFORE UPDATE OF password ON users
+        WHEN NEW.password <> OLD.password
+        BEGIN
+            SELECT RAISE(ABORT, 'forced password reset failure');
+        END;
+    `);
+
+    let failed;
+
+    try {
+        failed = await request("/users/reset-password", {
+            method: "POST",
+            body: {
+                email: customer.email,
+                otp,
+                newPassword
+            }
+        });
+    } finally {
+        await db.exec(
+            "DROP TRIGGER IF EXISTS users_block_password_reset"
+        );
+    }
+
+    assert.equal(failed.status, 500);
+    assert.equal(await readTokenVersion(customer.id), 0);
+
+    // The password and the token version rolled back together, so the
+    // pre-reset token is still valid.
+    expectStatus(
+        await request("/users/profile", { token: customer.token }),
+        200
+    );
+    expectStatus(
+        await request("/users/login", {
+            method: "POST",
+            body: {
+                user_name: customer.username,
+                password: customer.password
+            }
+        }),
+        200
+    );
+
+    // The OTP survived the rollback; the retry revokes the old token.
+    assert.equal(
+        (await resetPassword(customer, otp, newPassword)).status,
+        200
+    );
+    assert.equal(await readTokenVersion(customer.id), 1);
+    expectUnauthorized(
+        await request("/users/profile", { token: customer.token })
+    );
+};
+
+const concurrentLoginAndReset = async () => {
+    const customer = await createAccount();
+    const newPassword = "ConcurrentPassword123";
+    const otp = "975310";
+
+    await seedPasswordReset(customer.id, otp);
+
+    const loginWithOldPassword = () =>
+        request("/users/login", {
+            method: "POST",
+            body: {
+                user_name: customer.username,
+                password: customer.password
+            }
+        });
+
+    const [reset, ...logins] = await Promise.all([
+        request("/users/reset-password", {
+            method: "POST",
+            body: {
+                email: customer.email,
+                otp,
+                newPassword
+            }
+        }),
+        ...Array.from({ length: 8 }, loginWithOldPassword)
+    ]);
+
+    assert.equal(reset.status, 200);
+    assert.equal(await readTokenVersion(customer.id), 1);
+
+    // Logins racing the reset either complete before it (old-version token)
+    // or observe the new password (401). None may fail with a server error.
+    for (const login of logins) {
+        assert.ok(
+            login.status === 200 || login.status === 401,
+            `concurrent login returned ${login.status}: ${JSON.stringify(login.body)}`
+        );
+
+        if (login.status !== 200) {
+            continue;
+        }
+
+        const token = login.body.token;
+        const version = jwt.decode(token).token_version;
+        const profile = await request("/users/profile", { token });
+
+        if (version === 0) {
+            expectUnauthorized(profile);
+        } else {
+            assert.equal(version, 1);
+            expectStatus(profile, 200);
+        }
+    }
+
+    // Concurrent logins after the reset all receive accepted version 1
+    // tokens through the FIFO queue.
+    const freshLogins = await Promise.all(
+        Array.from({ length: 10 }, () =>
+            request("/users/login", {
+                method: "POST",
+                body: {
+                    user_name: customer.username,
+                    password: newPassword
+                }
+            })
+        )
+    );
+
+    for (const login of freshLogins) {
+        const body = expectStatus(login, 200);
+        assert.equal(jwt.decode(body.token).token_version, 1);
+        expectStatus(
+            await request("/users/profile", { token: body.token }),
+            200
+        );
+    }
+};
+
 const scenarios = {
     "login-and-account-state": loginAndAccountState,
     "header-and-token-validation": headerAndTokenValidation,
     "role-matrix": roleMatrix,
-    "ownership-and-concurrency": ownershipAndConcurrency
+    "ownership-and-concurrency": ownershipAndConcurrency,
+    "password-reset-revokes-tokens": passwordResetRevokesTokens,
+    "token-version-claims": tokenVersionClaimValidation,
+    "reset-rollback-preserves-tokens": resetRollbackPreservesTokens,
+    "concurrent-login-and-reset": concurrentLoginAndReset
 };
 
 const run = async () => {

@@ -18,3 +18,25 @@ test("customer, Partner, and Admin role boundaries are enforced", async () => {
 test("ownership checks and FIFO queued authentication remain intact", async () => {
     await runIsolatedScenario("ownership-and-concurrency", authWorker);
 });
+
+test("a password reset revokes Customer, Partner, and Admin tokens", async () => {
+    await runIsolatedScenario(
+        "password-reset-revokes-tokens",
+        authWorker
+    );
+});
+
+test("token version claims are validated and legacy tokens are version 0", async () => {
+    await runIsolatedScenario("token-version-claims", authWorker);
+});
+
+test("a failed password reset rolls back token version revocation", async () => {
+    await runIsolatedScenario(
+        "reset-rollback-preserves-tokens",
+        authWorker
+    );
+});
+
+test("concurrent logins and a password reset serialize safely", async () => {
+    await runIsolatedScenario("concurrent-login-and-reset", authWorker);
+});

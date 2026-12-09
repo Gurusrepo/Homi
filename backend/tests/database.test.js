@@ -73,7 +73,7 @@ test("initializes the configured temporary database", async () => {
         await db.all("SELECT version FROM schema_migrations ORDER BY version")
     ).map((row) => row.version);
 
-    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 });
 
 test("booking_estimates has rejection_reason column and existing schema intact", async () => {
@@ -89,7 +89,7 @@ test("booking_estimates has rejection_reason column and existing schema intact",
 
     const userColumns = await db.all("PRAGMA table_info(users)");
     const userColNames = userColumns.map((col) => col.name);
-    for (const col of ["role", "is_active"]) {
+    for (const col of ["role", "is_active", "token_version"]) {
         assert.ok(userColNames.includes(col), `users table missing column: ${col}`);
     }
 

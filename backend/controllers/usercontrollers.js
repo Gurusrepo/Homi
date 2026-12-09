@@ -105,7 +105,7 @@ const loginUser = async (request, response) => {
          return response.status(400).send("Valid Username and password are required")
     }
 
-    const getUserQuery = `SELECT user_id, password, is_active
+    const getUserQuery = `SELECT user_id, password, is_active, token_version
                             FROM users
                             WHERE user_name = ?`;
 
@@ -132,7 +132,10 @@ const loginUser = async (request, response) => {
     }
 
     const token = jwt.sign(
-      { user_id: getUser.user_id},
+      {
+        user_id: getUser.user_id,
+        token_version: getUser.token_version
+      },
       secret,
       {expiresIn : "1h"} //token expire
     );
@@ -369,9 +372,13 @@ const resetPassword = async (request, response) => {
       );
     }
 
-    // Update password
+    // Update password and advance the token version in one statement. Every
+    // JWT issued before this reset carries the old version and is rejected by
+    // the authentication middleware on its next request.
     await db.run(
-      `UPDATE users SET password = ? WHERE user_id = ?`,
+      `UPDATE users
+       SET password = ?, token_version = token_version + 1
+       WHERE user_id = ?`,
       [hashedPassword, resetRecord.user_id]
     );
 

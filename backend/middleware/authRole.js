@@ -67,13 +67,23 @@ const createAuthenticator = ({ requiredRole = null } = {}) => {
             return sendUnauthorized(response);
         }
 
+        // Tokens issued before token versioning are treated as version 0.
+        // They remain valid until their expiry, and are revoked as soon as
+        // the account's version advances (for example after a password reset).
+        const tokenVersion =
+            payload.token_version === undefined ? 0 : payload.token_version;
+
+        if (!Number.isSafeInteger(tokenVersion) || tokenVersion < 0) {
+            return sendUnauthorized(response);
+        }
+
         let user;
 
         try {
             const db = await initializedb();
 
             user = await db.get(
-                `SELECT user_id, role, is_active
+                `SELECT user_id, role, is_active, token_version
                  FROM users
                  WHERE user_id = ?`,
                 [payload.user_id]
@@ -88,6 +98,12 @@ const createAuthenticator = ({ requiredRole = null } = {}) => {
 
         // Deleted and inactive accounts are authentication failures.
         if (!user || Number(user.is_active) !== 1) {
+            return sendUnauthorized(response);
+        }
+
+        // A token whose version no longer matches the account has been
+        // revoked (for example by a password reset).
+        if (tokenVersion !== user.token_version) {
             return sendUnauthorized(response);
         }
 
