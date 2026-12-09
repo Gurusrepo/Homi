@@ -1,32 +1,7 @@
 const initializedb = require("../database/database");
 const createCustomerNotification = require("../services/customerNotificationService");
 
-const invalidateAfterRollbackFailure = async (
-    db,
-    operation,
-    rollbackError,
-    originalError
-) => {
-    console.error(
-        `${operation} rollback failed:`,
-        rollbackError,
-        "Original error:",
-        originalError
-    );
-    try {
-        await initializedb.invalidateConnection(db);
-    } catch (invalidationError) {
-        console.error(
-            `${operation} database connection invalidation failed:`,
-            invalidationError
-        );
-    }
-};
-
 const createBooking = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
 
         const userId = request.user_id;
@@ -115,7 +90,7 @@ const createBooking = async (request, response) => {
 
         // start database server
 
-        db = await initializedb();
+        const db = await initializedb();
 
         // Get current date and time in India
 
@@ -301,10 +276,8 @@ const createBooking = async (request, response) => {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `;
 
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
-        const result = await db.run(insertQuery, [
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
+            const result = await db.run(insertQuery, [
             userId,
             service.service_id,
             address.address_id,
@@ -331,12 +304,11 @@ const createBooking = async (request, response) => {
             sourceId: result.lastID
         });
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+            await commit();
 
-        // 7. Send response
+            // 7. Send response
 
-        return response.status(201).json({
+            return response.status(201).json({
             message: "Booking created successfully",
             booking: {
                 booking_id: result.lastID,
@@ -351,23 +323,13 @@ const createBooking = async (request, response) => {
                 status: "BOOKING_REQUESTED"
             }
         });
+        });
 
     } catch (err) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-                transactionStarted = false;
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Create booking",
-                    rollbackError,
-                    err
-                );
-                return response.status(500).json({
-                    error: "Unable to create booking"
-                });
-            }
+        if (initializedb.isTransactionConflict(err)) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
         }
 
         console.error("Create booking error:", err.message);
@@ -613,9 +575,6 @@ const getBookingById = async (request, response) => {
 
 
 const cancelBooking = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const userId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -699,12 +658,8 @@ const cancelBooking = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-
         // 5. Start transaction to prevent inconsistent cancellation
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         // 6. Fetch booking belonging to authenticated customer
         const booking = await db.get(`
             SELECT booking_id, status
@@ -714,8 +669,7 @@ const cancelBooking = async (request, response) => {
         `, [id, userId]);
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
 
             return response.status(404).json({
                 error: "Booking not found"
@@ -724,8 +678,7 @@ const cancelBooking = async (request, response) => {
 
         // 7. Check current booking status
         if (booking.status === "CANCELLED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
 
             return response.status(409).json({
                 error: "Booking is already cancelled"
@@ -742,8 +695,7 @@ const cancelBooking = async (request, response) => {
         ];
 
         if (!cancellableStatuses.includes(booking.status)) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
 
             return response.status(409).json({
                 error: "This booking cannot be cancelled at its current stage"
@@ -795,8 +747,7 @@ const cancelBooking = async (request, response) => {
         });
 
         // 10. Commit transaction
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+        await commit();
 
         return response.status(200).json({
             message: "Booking cancelled successfully",
@@ -810,24 +761,13 @@ const cancelBooking = async (request, response) => {
                 review_status: "PENDING"
             }
         });
+        });
 
     } catch (error) {
-
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-                transactionStarted = false;
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Cancellation",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to cancel booking"
-                });
-            }
+        if (initializedb.isTransactionConflict(error)) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
         }
 
         console.error("Booking cancellation error:", error.message);
@@ -840,9 +780,6 @@ const cancelBooking = async (request, response) => {
 
 
 const rescheduleBooking = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const userId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -996,10 +933,7 @@ const rescheduleBooking = async (request, response) => {
             `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 
         // 7. Check booking ownership and status
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         const booking = await db.get(`
             SELECT booking_id, preferred_date, preferred_time, status
             FROM bookings
@@ -1008,8 +942,7 @@ const rescheduleBooking = async (request, response) => {
         `, [id, userId]);
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({
                 error: "Booking not found"
             });
@@ -1017,8 +950,7 @@ const rescheduleBooking = async (request, response) => {
 
         // Allow rescheduling only before provider assignment
         if (booking.status !== "BOOKING_REQUESTED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "This booking cannot be rescheduled at its current stage"
             });
@@ -1041,8 +973,7 @@ const rescheduleBooking = async (request, response) => {
         ]);
 
         if (result.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking could not be rescheduled"
             });
@@ -1072,10 +1003,9 @@ const rescheduleBooking = async (request, response) => {
             sourceId: rescheduleResult.lastID
         });
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
-
         // 9. Return updated schedule
+        await commit();
+
         return response.status(200).json({
             message: "Booking rescheduled successfully",
             booking: {
@@ -1087,23 +1017,13 @@ const rescheduleBooking = async (request, response) => {
                 status: booking.status
             }
         });
+        });
 
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-                transactionStarted = false;
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Reschedule booking",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to reschedule booking"
-                });
-            }
+        if (initializedb.isTransactionConflict(error)) {
+            return response.status(503).json({
+                error: "Unable to process, please retry"
+            });
         }
 
         console.error("Reschedule booking error:", error.message);
@@ -1116,9 +1036,6 @@ const rescheduleBooking = async (request, response) => {
 
 
 const approveEstimate = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const userId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -1153,10 +1070,7 @@ const approveEstimate = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         // Step 1: Lookup + ownership → 404 if not found
         const booking = await db.get(
             `SELECT booking_id, status
@@ -1166,15 +1080,13 @@ const approveEstimate = async (request, response) => {
         );
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({ error: "Booking not found" });
         }
 
         // Step 2: Status check → 409 if invalid
         if (booking.status !== "ESTIMATE_SUBMITTED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking is not in ESTIMATE_SUBMITTED state"
             });
@@ -1188,8 +1100,7 @@ const approveEstimate = async (request, response) => {
         );
 
         if (!estimate) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Estimate version not found or not pending"
             });
@@ -1207,8 +1118,7 @@ const approveEstimate = async (request, response) => {
         );
 
         if (result.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking was modified by another request"
             });
@@ -1223,8 +1133,7 @@ const approveEstimate = async (request, response) => {
         );
 
         if (approveResult.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Estimate was modified by another request"
             });
@@ -1238,8 +1147,7 @@ const approveEstimate = async (request, response) => {
             [id, userId, `Customer approved estimate version ${estimate_version}`]
         );
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+        await commit();
 
         return response.status(200).json({
             message: "Estimate approved successfully",
@@ -1254,26 +1162,10 @@ const approveEstimate = async (request, response) => {
                 status: "APPROVED"
             }
         });
+        });
 
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Approve estimate",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to approve estimate"
-                });
-            }
-            transactionStarted = false;
-        }
-
-        if (error.message && error.message.includes("SQLITE_BUSY")) {
+        if (initializedb.isTransactionConflict(error)) {
             return response.status(503).json({
                 error: "Unable to process, please retry"
             });
@@ -1286,9 +1178,6 @@ const approveEstimate = async (request, response) => {
 
 
 const rejectEstimate = async (request, response) => {
-    let db;
-    let transactionStarted = false;
-
     try {
         const userId = request.user_id;
         const bookingId = request.params.bookingId;
@@ -1323,10 +1212,7 @@ const rejectEstimate = async (request, response) => {
             });
         }
 
-        db = await initializedb();
-        await db.exec("BEGIN IMMEDIATE;");
-        transactionStarted = true;
-
+        return await initializedb.withTransaction(async (db, { commit, rollback }) => {
         // Step 1: Lookup + ownership → 404 if not found
         const booking = await db.get(
             `SELECT booking_id, status
@@ -1336,15 +1222,13 @@ const rejectEstimate = async (request, response) => {
         );
 
         if (!booking) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(404).json({ error: "Booking not found" });
         }
 
         // Step 2: Status check → 409 if invalid (booking stays ESTIMATE_SUBMITTED)
         if (booking.status !== "ESTIMATE_SUBMITTED") {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Booking is not in ESTIMATE_SUBMITTED state"
             });
@@ -1358,8 +1242,7 @@ const rejectEstimate = async (request, response) => {
         );
 
         if (!estimate) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Estimate version not found or not pending"
             });
@@ -1376,8 +1259,7 @@ const rejectEstimate = async (request, response) => {
         );
 
         if (rejectResult.changes !== 1) {
-            await db.exec("ROLLBACK;");
-            transactionStarted = false;
+            await rollback();
             return response.status(409).json({
                 error: "Estimate was modified by another request"
             });
@@ -1391,8 +1273,7 @@ const rejectEstimate = async (request, response) => {
             [id, userId, `Customer rejected estimate version ${estimate_version}`]
         );
 
-        await db.exec("COMMIT;");
-        transactionStarted = false;
+        await commit();
 
         return response.status(200).json({
             message: "Estimate rejected successfully",
@@ -1403,26 +1284,10 @@ const rejectEstimate = async (request, response) => {
                 rejection_reason: rejection_reason ? rejection_reason.trim() : null
             }
         });
+        });
 
     } catch (error) {
-        if (db && transactionStarted) {
-            try {
-                await db.exec("ROLLBACK;");
-            } catch (rollbackError) {
-                await invalidateAfterRollbackFailure(
-                    db,
-                    "Reject estimate",
-                    rollbackError,
-                    error
-                );
-                return response.status(500).json({
-                    error: "Unable to reject estimate"
-                });
-            }
-            transactionStarted = false;
-        }
-
-        if (error.message && error.message.includes("SQLITE_BUSY")) {
+        if (initializedb.isTransactionConflict(error)) {
             return response.status(503).json({
                 error: "Unable to process, please retry"
             });

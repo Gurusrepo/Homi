@@ -16,7 +16,8 @@ process.env.DATABASE_PATH = TEST_DB_PATH;
 const sha256 = (filePath) =>
     crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 
-const realDbHashBefore = sha256(REAL_DB_PATH);
+const realDatabaseExists = fs.existsSync(REAL_DB_PATH);
+const realDbHashBefore = realDatabaseExists ? sha256(REAL_DB_PATH) : null;
 
 const initializedb = require("../database/database");
 let primaryDb = null;
@@ -60,6 +61,11 @@ test("initializes the configured temporary database", async () => {
         "customer_notifications",
         "booking_reschedule_history",
         "booking_reviews",
+        "email_change_requests",
+        "email_change_password_attempts",
+        "email_outbox",
+        "registration_email_verifications",
+        "rate_limit_counters",
         "schema_migrations"
     ]) {
         assert.ok(tables.includes(table), `expected table ${table}`);
@@ -69,7 +75,7 @@ test("initializes the configured temporary database", async () => {
         await db.all("SELECT version FROM schema_migrations ORDER BY version")
     ).map((row) => row.version);
 
-    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
 });
 
 test("booking_estimates has rejection_reason column and existing schema intact", async () => {
@@ -85,7 +91,7 @@ test("booking_estimates has rejection_reason column and existing schema intact",
 
     const userColumns = await db.all("PRAGMA table_info(users)");
     const userColNames = userColumns.map((col) => col.name);
-    for (const col of ["role", "is_active"]) {
+    for (const col of ["role", "is_active", "token_version", "email_verified"]) {
         assert.ok(userColNames.includes(col), `users table missing column: ${col}`);
     }
 
@@ -131,6 +137,36 @@ test("configures busy_timeout and foreign keys", async () => {
 
     const foreignKeys = await db.get("PRAGMA foreign_keys");
     assert.equal(foreignKeys.foreign_keys, 1);
+});
+
+test("production refuses to create a missing database file", () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    const previousDatabasePath = process.env.DATABASE_PATH;
+
+    process.env.NODE_ENV = "production";
+    process.env.DATABASE_PATH = path.join(
+        TEST_DB_DIR,
+        "missing-production-database.db"
+    );
+
+    try {
+        assert.throws(
+            () => initializedb.resolveDatabasePath(),
+            /Production database file must already exist/
+        );
+    } finally {
+        if (previousNodeEnv === undefined) {
+            delete process.env.NODE_ENV;
+        } else {
+            process.env.NODE_ENV = previousNodeEnv;
+        }
+
+        if (previousDatabasePath === undefined) {
+            delete process.env.DATABASE_PATH;
+        } else {
+            process.env.DATABASE_PATH = previousDatabasePath;
+        }
+    }
 });
 
 test("seeds the catalogue exactly once", async () => {
@@ -182,6 +218,11 @@ test("re-initialization does not advance AUTOINCREMENT ids", async () => {
     }
 });
 
-test("real database is byte-identical after test initialization", () => {
+test("real database is byte-identical after test initialization", (t) => {
+    if (!realDatabaseExists) {
+        t.skip("real database is absent");
+        return;
+    }
+
     assert.equal(sha256(REAL_DB_PATH), realDbHashBefore);
 });

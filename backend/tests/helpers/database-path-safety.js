@@ -6,13 +6,51 @@ const normalize = (value) => {
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 };
 
+const resolveRealPath = (value, depth = 0) => {
+    const resolved = path.resolve(value);
+
+    try {
+        return fs.realpathSync(resolved);
+    } catch (error) {
+        if (error.code !== "ENOENT" || depth >= 40) {
+            throw error;
+        }
+    }
+
+    let linkTarget = null;
+
+    try {
+        linkTarget = fs.readlinkSync(resolved);
+    } catch (error) {
+        if (
+            error.code !== "ENOENT" &&
+            error.code !== "EINVAL" &&
+            error.code !== "UNKNOWN"
+        ) {
+            throw error;
+        }
+    }
+
+    if (linkTarget !== null) {
+        return resolveRealPath(
+            path.resolve(path.dirname(resolved), linkTarget),
+            depth + 1
+        );
+    }
+
+    return path.join(
+        resolveRealPath(path.dirname(resolved), depth + 1),
+        path.basename(resolved)
+    );
+};
+
 const assertSafeDatabasePath = (databasePath, allowedRoot, realDatabasePath) => {
     const root = fs.realpathSync(allowedRoot);
-    const realDatabase = fs.realpathSync(realDatabasePath);
+    const realDatabase = resolveRealPath(realDatabasePath);
     const candidatePath = path.resolve(databasePath);
     const candidateParent = fs.realpathSync(path.dirname(candidatePath));
     const candidate = fs.existsSync(candidatePath)
-        ? fs.realpathSync(candidatePath)
+        ? resolveRealPath(candidatePath)
         : path.join(candidateParent, path.basename(candidatePath));
     const relative = path.relative(root, candidate);
 

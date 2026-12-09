@@ -1,84 +1,133 @@
 const jwt = require("jsonwebtoken");
+const initializedb = require("../database/database");
 
 /**
- * Shared role-based authentication factory.
+ * Shared database-backed authentication.
  *
- * Resolves role and is_active from the current SQLite users record on every
- * request. Does not add role claims to JWTs; existing customer sessions remain
- * valid. Role values are kept as stored in the database (e.g. 'PROVIDER').
- *
- * @param {string} requiredRole - 'PROVIDER' or 'ADMIN'
- * @returns {Function} Express middleware
+ * Verifies a Bearer JWT, resolves the current account from SQLite on every
+ * request, and optionally enforces a single role. Role values are kept as
+ * stored in the database (for example 'PROVIDER').
  */
-const authenticateWithRole = (requiredRole) => {
+
+const UNAUTHORIZED_BODY = { error: "Unauthorized" };
+const FORBIDDEN_BODY = { error: "Forbidden" };
+const SERVER_ERROR_BODY = { error: "Internal server error" };
+
+const sendUnauthorized = (response) => {
+    response.set("WWW-Authenticate", 'Bearer realm="homi"');
+    return response.status(401).json(UNAUTHORIZED_BODY);
+};
+
+const sendForbidden = (response) =>
+    response.status(403).json(FORBIDDEN_BODY);
+
+const createAuthenticator = ({ requiredRole = null } = {}) => {
     return async (request, response, next) => {
         const authHeader = request.headers["authorization"];
 
-        if (!authHeader) {
-            return response.status(401).send("Unauthorized");
+        if (typeof authHeader !== "string") {
+            return sendUnauthorized(response);
         }
 
         const parts = authHeader.split(" ");
 
-        // Strictly require the Bearer scheme and exactly one token.
-        if (parts.length !== 2 || parts[0] !== "Bearer") {
-            return response.status(401).send("Unauthorized");
+        // Require exactly one scheme and one token. The scheme is
+        // case-insensitive; the token itself must not contain spaces.
+        if (
+            parts.length !== 2 ||
+            !/^Bearer$/i.test(parts[0]) ||
+            !parts[1]
+        ) {
+            return sendUnauthorized(response);
         }
-
-        const token = parts[1];
 
         const secret = process.env.JWT_SECRET;
 
         if (!secret) {
-            return response.status(500).send("Server configuration error");
+            console.error("JWT_SECRET is not configured");
+            return response.status(500).json(SERVER_ERROR_BODY);
         }
 
-        jwt.verify(token, secret, async (error, payload) => {
-            if (error) {
-                return response.status(401).send("Unauthorized");
-            }
+        let payload;
 
-            const userId = payload && payload.user_id;
+        try {
+            payload = jwt.verify(parts[1], secret, {
+                algorithms: ["HS256"]
+            });
+        } catch {
+            return sendUnauthorized(response);
+        }
 
-            if (!Number.isInteger(userId) || userId <= 0) {
-                return response.status(401).send("Unauthorized");
-            }
+        if (
+            !payload ||
+            typeof payload !== "object" ||
+            !Number.isSafeInteger(payload.user_id) ||
+            payload.user_id <= 0
+        ) {
+            return sendUnauthorized(response);
+        }
 
-            let db;
-            try {
-                db = await require("../database/database")();
+        // Tokens issued before token versioning are treated as version 0.
+        // They remain valid until their expiry, and are revoked as soon as
+        // the account's version advances (for example after a password reset).
+        const tokenVersion =
+            payload.token_version === undefined ? 0 : payload.token_version;
 
-                const row = await db.get(
-                    "SELECT role, is_active FROM users WHERE user_id = ?",
-                    [userId]
-                );
+        if (!Number.isSafeInteger(tokenVersion) || tokenVersion < 0) {
+            return sendUnauthorized(response);
+        }
 
-                if (!row) {
-                    return response.status(401).send("Unauthorized");
-                }
+        let user;
 
-                request.user_id = userId;
-                request.user_role = row.role;
-                request.user_is_active = row.is_active;
+        try {
+            const db = await initializedb();
 
-                if (row.role !== requiredRole) {
-                    return response.status(403).send("Forbidden");
-                }
+            user = await db.get(
+                `SELECT user_id, role, is_active, token_version
+                 FROM users
+                 WHERE user_id = ?`,
+                [payload.user_id]
+            );
+        } catch (dbError) {
+            console.error(
+                "Authentication database error:",
+                dbError.message
+            );
+            return response.status(500).json(SERVER_ERROR_BODY);
+        }
 
-                if (row.is_active !== 1) {
-                    return response.status(403).send("Forbidden");
-                }
+        // Deleted and inactive accounts are authentication failures.
+        if (!user || Number(user.is_active) !== 1) {
+            return sendUnauthorized(response);
+        }
 
-                next();
-            } catch (dbError) {
-                console.error(
-                    "Role authentication database error:",
-                    dbError.message
-                );
-                return response.status(500).send("Internal server error");
-            }
-        });
+        // A token whose version no longer matches the account has been
+        // revoked (for example by a password reset).
+        if (tokenVersion !== user.token_version) {
+            return sendUnauthorized(response);
+        }
+
+        // A valid, active account with the wrong role is a forbidden request.
+        if (requiredRole !== null && user.role !== requiredRole) {
+            return sendForbidden(response);
+        }
+
+        request.user = {
+            user_id: user.user_id,
+            role: user.role
+        };
+        request.user_id = user.user_id;
+        request.user_role = user.role;
+        request.user_is_active = user.is_active;
+
+        return next();
     };
 };
 
+const authenticate = createAuthenticator();
+const authenticateWithRole = (requiredRole) =>
+    createAuthenticator({ requiredRole });
+
 module.exports = authenticateWithRole;
+module.exports.authenticate = authenticate;
+module.exports.authenticateWithRole = authenticateWithRole;

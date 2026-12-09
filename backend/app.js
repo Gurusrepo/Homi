@@ -1,7 +1,14 @@
 const express = require("express");
 require("dotenv").config();
 
+const { parseTrustProxy } = require("./services/rateLimitConfig");
+
 const app = express();
+
+// Client IPs must come from Express request.ip. `true` is rejected so a
+// directly exposed server cannot be tricked with a spoofed forwarding header.
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
+
 app.use(express.json());
 
 const userroutes = require("./routes/userroutes");

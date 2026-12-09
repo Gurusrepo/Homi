@@ -1,7 +1,14 @@
 const { open } = require("sqlite");
 const sqlite3 = require("sqlite3");
+const fs = require("fs");
 const path = require("path");
 const runMigrations = require("./migrationRunner");
+const {
+    runExclusive,
+    withTransaction,
+    isTransactionConflict,
+    getQueueStats
+} = require("./transactionQueue");
 
 const DEFAULT_DB_PATH = path.join(__dirname, "database.db");
 
@@ -9,12 +16,33 @@ const DEFAULT_DB_PATH = path.join(__dirname, "database.db");
 // DATABASE_PATH at a temporary database instead of the real one.
 const resolveDatabasePath = () => {
     const configuredPath = process.env.DATABASE_PATH;
+    const dbpath = typeof configuredPath === "string" && configuredPath.trim()
+        ? path.resolve(configuredPath.trim())
+        : DEFAULT_DB_PATH;
 
-    if (typeof configuredPath === "string" && configuredPath.trim()) {
-        return path.resolve(configuredPath.trim());
+    if (process.env.NODE_ENV === "production") {
+        let databaseStats;
+
+        try {
+            databaseStats = fs.statSync(dbpath);
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                throw error;
+            }
+
+            throw new Error(
+                "Production database file must already exist; refusing to initialize a new database"
+            );
+        }
+
+        if (!databaseStats.isFile()) {
+            throw new Error(
+                "Production database path must point to an existing file"
+            );
+        }
     }
 
-    return DEFAULT_DB_PATH;
+    return dbpath;
 };
 
 const INIT_LOCK_TIMEOUT_MS = 10000;
@@ -55,7 +83,7 @@ let dbPromise = null;
 let connectionInvalidationPromise = null;
 let unavailableError = null;
 
-const initializedb = async () => {
+const getRawConnection = async () => {
     if (unavailableError) {
         throw unavailableError;
     }
@@ -79,10 +107,18 @@ const initializedb = async () => {
 
             releaseInitializationLock = await acquireInitializationLock(dbpath);
 
-            db = await open({
+            const openOptions = {
                 filename: dbpath,
                 driver: sqlite3.Database
-            });
+            };
+
+            if (process.env.NODE_ENV === "production") {
+                // Avoid a create-on-open race if the database disappears
+                // after the existence check.
+                openOptions.mode = sqlite3.OPEN_READWRITE;
+            }
+
+            db = await open(openOptions);
         
             await db.run("PRAGMA busy_timeout = 5000");
             await db.run("PRAGMA foreign_keys = ON");
@@ -431,7 +467,80 @@ const initializedb = async () => {
     return dbPromise;
 };
 
-const invalidateConnection = async (connection) => {
+let queuedConnection = null;
+
+// Close the cached connection without re-entering the queue. This is only
+// called from a queued task, so no other database operation can be active.
+const performClose = async () => {
+    const cachedPromise = dbPromise;
+    if (!cachedPromise) {
+        return;
+    }
+
+    let connection;
+    try {
+        connection = await cachedPromise;
+    } catch {
+        return;
+    }
+
+    if (dbPromise === cachedPromise) {
+        dbPromise = null;
+    }
+
+    await connection.close();
+};
+
+const createQueuedConnection = () => ({
+    run: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.run(...args);
+            },
+            { label: "write" }
+        ),
+    get: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.get(...args);
+            },
+            { label: "read" }
+        ),
+    all: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.all(...args);
+            },
+            { label: "read" }
+        ),
+    exec: (...args) =>
+        runExclusive(
+            async () => {
+                const db = await getRawConnection();
+                return db.exec(...args);
+            },
+            { label: "exec" }
+        ),
+    close: () =>
+        runExclusive(() => performClose(), {
+            label: "close",
+            timeoutMs: 0
+        })
+});
+
+const initializedb = async () => {
+    if (!queuedConnection) {
+        queuedConnection = createQueuedConnection();
+    }
+
+    await getRawConnection();
+    return queuedConnection;
+};
+
+const performInvalidation = async (connection) => {
     if (connectionInvalidationPromise) {
         return connectionInvalidationPromise;
     }
@@ -481,8 +590,38 @@ const invalidateConnection = async (connection) => {
     }
 };
 
+const invalidateConnection = (connection) =>
+    runExclusive(() => performInvalidation(connection), {
+        label: "invalidate"
+    });
+
 initializedb.resolveDatabasePath = resolveDatabasePath;
 initializedb.invalidateConnection = invalidateConnection;
+initializedb.getRawConnection = getRawConnection;
+initializedb.runExclusive = runExclusive;
+initializedb.getQueueStats = getQueueStats;
+initializedb.isTransactionConflict = isTransactionConflict;
+initializedb.withTransaction = (work, options = {}) =>
+    withTransaction(getRawConnection, work, {
+        ...options,
+        onRollbackFailure: async (db, rollbackError, originalError) => {
+            console.error(
+                "Transaction rollback failed:",
+                rollbackError,
+                "Original error:",
+                originalError
+            );
+
+            try {
+                await performInvalidation(db);
+            } catch (invalidationError) {
+                console.error(
+                    "Database connection invalidation failed:",
+                    invalidationError
+                );
+            }
+        }
+    });
 
 module.exports = initializedb;
 

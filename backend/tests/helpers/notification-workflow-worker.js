@@ -84,6 +84,11 @@ const createAccount = async (role = "CUSTOMER") => {
     );
     assert.ok(user, "registered fixture user should exist");
 
+    await db.run(
+        "UPDATE users SET email_verified = 1 WHERE user_id = ?",
+        [user.user_id]
+    );
+
     if (role !== "CUSTOMER") {
         await db.run(
             "UPDATE users SET role = ?, is_active = 1 WHERE user_id = ?",
@@ -1045,7 +1050,7 @@ const rollbackFailureInvalidatesConnection = async () => {
     const addressId = await createAddress(customer);
     await rejectNotificationWrites();
 
-    const poisonedConnection = db;
+    const poisonedConnection = await initializedb.getRawConnection();
     const originalExec = poisonedConnection.exec.bind(poisonedConnection);
     poisonedConnection.exec = async (statement, ...parameters) => {
         if (
@@ -1073,7 +1078,8 @@ const rollbackFailureInvalidatesConnection = async () => {
     );
 
     db = await initializedb();
-    assert.notEqual(db, poisonedConnection);
+    const replacementConnection = await initializedb.getRawConnection();
+    assert.notEqual(replacementConnection, poisonedConnection);
     assert.equal(
         (await db.get(
             "SELECT COUNT(*) AS count FROM bookings WHERE user_id = ?",
