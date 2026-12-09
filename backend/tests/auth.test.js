@@ -37,6 +37,30 @@ test("a failed password reset rolls back token version revocation", async () => 
     );
 });
 
+test("registration verification delivers OTP and issues the authenticated session", { timeout: 120000 }, async () => {
+    await runIsolatedScenario(
+        "registration-email-verification",
+        authWorker,
+        {
+            RATE_LIMIT_REGISTER_EMAIL_MAX: "1000",
+            RATE_LIMIT_REGISTER_IP_MAX: "100",
+            RATE_LIMIT_REGISTER_IP_DAILY_MAX: "1000"
+        }
+    );
+});
+
+test("registration resends use the registration rate limits", { timeout: 120000 }, async () => {
+    await runIsolatedScenario(
+        "registration-resend-rate-limit",
+        authWorker,
+        {
+            RATE_LIMIT_REGISTER_EMAIL_MAX: "2",
+            RATE_LIMIT_REGISTER_IP_MAX: "100",
+            RATE_LIMIT_REGISTER_IP_DAILY_MAX: "1000"
+        }
+    );
+});
+
 test("concurrent logins and a password reset serialize safely", async () => {
     await runIsolatedScenario("concurrent-login-and-reset", authWorker);
 });

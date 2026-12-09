@@ -3,6 +3,12 @@ const bcrypt = require("bcrypt");
 
 const initializedb = require("../database/database");
 const { getEmailConfig } = require("./emailConfig");
+const { getRateLimitConfig } = require("./rateLimitConfig");
+const {
+    subjectHash,
+    consume,
+    createRule
+} = require("./rateLimitService");
 const emailService = require("./emailService");
 const { enqueueEmail, retirePendingOtpForChanges } = require("./emailOutbox");
 
@@ -108,6 +114,45 @@ const guard = async (work) => {
     }
 };
 
+// Persistent counters are consumed before the workflow transaction so the
+// queued database facade is never re-entered from inside a transaction. A
+// limiter storage failure is fail-closed: the request is refused with 503.
+const applyPersistentLimits = async (rules) => {
+    try {
+        let retryAfter = 0;
+
+        for (const rule of rules) {
+            const result = await consume(rule);
+
+            if (!result.allowed) {
+                retryAfter = Math.max(
+                    retryAfter,
+                    result.retryAfterSeconds
+                );
+            }
+        }
+
+        if (retryAfter > 0) {
+            return {
+                status: 429,
+                retryAfterSeconds: retryAfter,
+                body: { message: RATE_LIMIT_MESSAGE }
+            };
+        }
+
+        return null;
+    } catch (error) {
+        console.error(
+            "Email change rate limiter failure:",
+            error.message
+        );
+        return {
+            status: 503,
+            body: { message: "Unable to process, please retry" }
+        };
+    }
+};
+
 const maybeEnqueueBlockedNotice = async (
     db,
     { newEmail, relatedChangeId = null, now }
@@ -196,7 +241,7 @@ const recordPasswordFailure = async (db, { userId, attempts, now }) => {
     };
 };
 
-const requestEmailChange = async (userId, input = {}) =>
+const requestEmailChange = async (userId, input = {}, context = {}) =>
     guard(async () => {
         const config = getEmailConfig();
 
@@ -226,6 +271,33 @@ const requestEmailChange = async (userId, input = {}) =>
                 status: 400,
                 body: { message: "Current password is required." }
             };
+        }
+
+        const rateConfig = getRateLimitConfig();
+        const ip = context.ip || "unknown";
+        const limited = await applyPersistentLimits([
+            createRule(
+                "email-change:ip",
+                subjectHash("email-change:ip", ip),
+                rateConfig.emailChange.ipMax,
+                rateConfig.emailChange.ipWindowSeconds
+            ),
+            createRule(
+                "email-change:user:day",
+                subjectHash("email-change:user:day", userId),
+                rateConfig.emailChange.userDailyMax,
+                rateConfig.emailChange.userDailyWindowSeconds
+            ),
+            createRule(
+                "email-change:target:day",
+                subjectHash("email-change:target:day", newEmail),
+                rateConfig.emailChange.targetDailyMax,
+                rateConfig.emailChange.targetDailyWindowSeconds
+            )
+        ]);
+
+        if (limited) {
+            return limited;
         }
 
         const snapshot = await initializedb.withTransaction(async (db) => {
@@ -528,7 +600,7 @@ const requestEmailChange = async (userId, input = {}) =>
         });
     });
 
-const verifyEmailChange = async (userId, input = {}) =>
+const verifyEmailChange = async (userId, input = {}, context = {}) =>
     guard(async () => {
         const config = getEmailConfig();
 
@@ -547,6 +619,29 @@ const verifyEmailChange = async (userId, input = {}) =>
                 status: 400,
                 body: { message: GENERIC_INVALID_MESSAGE }
             };
+        }
+
+        // A persistent per-user cap stops OTP cycling: requesting a fresh code
+        // does not restore the guess budget. The IP cap bounds a single host.
+        const rateConfig = getRateLimitConfig();
+        const ip = context.ip || "unknown";
+        const limited = await applyPersistentLimits([
+            createRule(
+                "email-change:verify:user",
+                subjectHash("email-change:verify:user", userId),
+                rateConfig.emailChange.verifyUserMax,
+                rateConfig.emailChange.verifyUserWindowSeconds
+            ),
+            createRule(
+                "email-change:verify:ip",
+                subjectHash("email-change:verify:ip", ip),
+                rateConfig.emailChange.verifyIpMax,
+                rateConfig.emailChange.verifyIpWindowSeconds
+            )
+        ]);
+
+        if (limited) {
+            return limited;
         }
 
         return initializedb.withTransaction(async (db, { rollback }) => {

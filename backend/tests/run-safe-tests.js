@@ -13,6 +13,35 @@ const sha256 = (value) =>
 
 const hashFile = (filePath) => sha256(fs.readFileSync(filePath));
 
+// Existing integration scenarios exercise authentication, email-change and
+// booking workflows rather than throttling. Keep their rate-limit ceilings
+// far above the number of requests they make; the dedicated rate-limit
+// scenarios set explicit low limits in their own child environment.
+const RELAXED_RATE_LIMITS = {
+    RATE_LIMIT_LOGIN_PAIR_MAX: "1000",
+    RATE_LIMIT_LOGIN_ACCOUNT_MAX: "10000",
+    RATE_LIMIT_LOGIN_IP_MAX: "10000",
+    RATE_LIMIT_LOGIN_IP_DAILY_MAX: "100000",
+    RATE_LIMIT_REGISTER_IP_MAX: "1000",
+    RATE_LIMIT_REGISTER_IP_DAILY_MAX: "10000",
+    RATE_LIMIT_REGISTER_EMAIL_MAX: "1000",
+    RATE_LIMIT_FORGOT_EMAIL_COOLDOWN_MAX: "100",
+    RATE_LIMIT_FORGOT_EMAIL_MAX: "1000",
+    RATE_LIMIT_FORGOT_EMAIL_DAILY_MAX: "10000",
+    RATE_LIMIT_FORGOT_ACCOUNT_ISSUANCE_DAILY_MAX: "1000",
+    RATE_LIMIT_FORGOT_IP_MAX: "10000",
+    RATE_LIMIT_FORGOT_IP_DAILY_MAX: "100000",
+    RATE_LIMIT_RESET_EMAIL_MAX: "1000",
+    RATE_LIMIT_RESET_EMAIL_DAILY_MAX: "10000",
+    RATE_LIMIT_RESET_ACCOUNT_FAILURE_DAILY_MAX: "1000",
+    RATE_LIMIT_RESET_IP_MAX: "10000",
+    RATE_LIMIT_EMAIL_CHANGE_IP_MAX: "10000",
+    RATE_LIMIT_EMAIL_CHANGE_USER_DAILY_MAX: "10000",
+    RATE_LIMIT_EMAIL_CHANGE_TARGET_DAILY_MAX: "10000",
+    RATE_LIMIT_EMAIL_CHANGE_VERIFY_USER_MAX: "10000",
+    RATE_LIMIT_EMAIL_CHANGE_VERIFY_IP_MAX: "10000"
+};
+
 const runTestSuite = (env) =>
     new Promise((resolve, reject) => {
         const child = spawn(process.execPath, ["--test"], {
@@ -53,7 +82,10 @@ const main = async () => {
 
         const env = {
             ...process.env,
+            ...RELAXED_RATE_LIMITS,
             NODE_ENV: "test",
+            HOMI_RATE_LIMIT_TEST_MODE: "1",
+            RATE_LIMIT_SECRET: crypto.randomBytes(32).toString("base64url"),
             DATABASE_PATH: fallbackDatabasePath,
             HOMI_TEST_TEMP_ROOT: tempRoot
         };

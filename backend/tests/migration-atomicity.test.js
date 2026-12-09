@@ -185,3 +185,187 @@ test("a runner-managed migration cannot start a nested transaction", async () =>
         await db.close();
     }
 });
+
+test("the rate-limit migration creates its table and expiry index", async () => {
+    const db = await openDatabase("rate-limit-schema.db");
+    const rateLimitMigration = require("../database/migrations/016_rate_limit_counters");
+
+    try {
+        await runMigrationSet(db, [rateLimitMigration]);
+
+        assert.equal(await tableExists(db, "rate_limit_counters"), true);
+
+        const columns = (
+            await db.all("PRAGMA table_info(rate_limit_counters)")
+        ).map((column) => column.name);
+        assert.deepEqual(columns, [
+            "bucket",
+            "subject",
+            "window_start",
+            "expires_at",
+            "hits",
+            "updated_at"
+        ]);
+
+        const index = await db.get(
+            `SELECT name
+               FROM sqlite_master
+              WHERE type = 'index'
+                AND name = 'idx_rate_limit_counters_expires'`
+        );
+        assert.ok(index, "expected the expiry index to exist");
+
+        const version = await db.get(
+            "SELECT migration_name FROM schema_migrations WHERE version = ?",
+            [rateLimitMigration.version]
+        );
+        assert.equal(version.migration_name, "rate_limit_counters");
+    } finally {
+        await db.close();
+    }
+});
+
+test("the rate-limit migration rolls back its schema and version row on failure", async () => {
+    const db = await openDatabase("rate-limit-rollback.db");
+    const rateLimitMigration = require("../database/migrations/016_rate_limit_counters");
+
+    const failingMigration = {
+        version: 916,
+        name: "synthetic_rate_limit_failure",
+        runnerManaged: true,
+        up: async (handle) => {
+            await rateLimitMigration.up(handle);
+            throw new Error("synthetic rate-limit migration failure");
+        }
+    };
+
+    try {
+        await assert.rejects(
+            () => runMigrationSet(db, [failingMigration]),
+            /synthetic rate-limit migration failure/
+        );
+
+        assert.equal(await tableExists(db, "rate_limit_counters"), false);
+
+        const index = await db.get(
+            `SELECT name
+               FROM sqlite_master
+              WHERE type = 'index'
+                AND name = 'idx_rate_limit_counters_expires'`
+        );
+        assert.equal(index, undefined);
+
+        const version = await db.get(
+            "SELECT version FROM schema_migrations WHERE version = ?",
+            [failingMigration.version]
+        );
+        assert.equal(version, undefined);
+    } finally {
+        await db.close();
+    }
+});
+
+test("registration verification migration preserves existing users as verified", async () => {
+    const db = await openDatabase("registration-verification.db");
+    const migration = require("../database/migrations/017_registration_email_verification");
+
+    try {
+        await db.exec(`
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL
+            );
+            INSERT INTO users (email) VALUES ('existing@example.test');
+        `);
+
+        await runMigrationSet(db, [migration]);
+
+        const existing = await db.get(
+            "SELECT email_verified FROM users WHERE email = ?",
+            ["existing@example.test"]
+        );
+        assert.deepEqual(existing, { email_verified: 1 });
+
+        const user = await db.run(
+            "INSERT INTO users (email, email_verified) VALUES (?, 0)",
+            ["new@example.test"]
+        );
+        await db.run(
+            `INSERT INTO registration_email_verifications
+                (user_id, otp_hash, attempts, created_at, expires_at)
+             VALUES (?, ?, 0, ?, ?)`,
+            [user.lastID, "a".repeat(64), 1000, 601000]
+        );
+
+        await assert.rejects(
+            () => db.run(
+                "UPDATE users SET email_verified = 2 WHERE user_id = ?",
+                [user.lastID]
+            ),
+            /CHECK constraint failed/
+        );
+
+        await db.run("DELETE FROM users WHERE user_id = ?", [user.lastID]);
+        const verification = await db.get(
+            `SELECT user_id
+               FROM registration_email_verifications
+              WHERE user_id = ?`,
+            [user.lastID]
+        );
+        assert.equal(verification, undefined);
+
+        const version = await db.get(
+            "SELECT migration_name FROM schema_migrations WHERE version = 17"
+        );
+        assert.deepEqual(version, {
+            migration_name: "registration_email_verification"
+        });
+        const integrity = await db.get("PRAGMA integrity_check");
+        assert.equal(integrity.integrity_check, "ok");
+        assert.deepEqual(await db.all("PRAGMA foreign_key_check"), []);
+    } finally {
+        await db.close();
+    }
+});
+
+test("registration verification migration rolls back schema and version on failure", async () => {
+    const db = await openDatabase("registration-verification-rollback.db");
+    const migration = require("../database/migrations/017_registration_email_verification");
+    const failingMigration = {
+        ...migration,
+        up: async (handle) => {
+            await migration.up(handle);
+            throw new Error("synthetic registration verification failure");
+        }
+    };
+
+    try {
+        await db.exec(`
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL
+            );
+        `);
+
+        await assert.rejects(
+            () => runMigrationSet(db, [failingMigration]),
+            /synthetic registration verification failure/
+        );
+        assert.equal(
+            await tableExists(db, "registration_email_verifications"),
+            false
+        );
+        const columns = (
+            await db.all("PRAGMA table_info(users)")
+        ).map((column) => column.name);
+        assert.equal(columns.includes("email_verified"), false);
+        assert.equal(
+            await db.get(
+                "SELECT version FROM schema_migrations WHERE version = 17"
+            ),
+            undefined
+        );
+    } finally {
+        await db.close();
+    }
+});

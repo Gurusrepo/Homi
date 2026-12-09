@@ -5,6 +5,8 @@ const app = require("./app");
 const { getEmailConfig } = require("./services/emailConfig");
 const { assertCryptoReady } = require("./services/emailService");
 const { startEmailOutboxDispatcher } = require("./services/emailOutbox");
+const { getRateLimitConfig } = require("./services/rateLimitConfig");
+const { startRateLimitCleanup } = require("./services/rateLimitService");
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -16,12 +18,40 @@ const closeServer = (server) =>
 const startServer = async () => {
     try {
         // Fail fast before touching the database or the listener when the
-        // email configuration is invalid or the outbox key is unavailable.
+        // email or rate-limit configuration is invalid.
+        getRateLimitConfig();
         const config = getEmailConfig();
         assertCryptoReady();
 
+        if (process.env.RATE_LIMIT_ENABLED === "false") {
+            console.warn(
+                "RATE_LIMIT_ENABLED=false: general persistent rate limiting " +
+                "is disabled and other auth endpoints are unthrottled. " +
+                "Account-scoped password-recovery budgets remain enforced."
+            );
+        }
+
+        if (process.env.NODE_ENV === "production" && !process.env.TRUST_PROXY) {
+            console.warn(
+                "TRUST_PROXY is not set; client IP rate limits use the " +
+                "direct socket address. Set TRUST_PROXY to the number of " +
+                "trusted proxy hops or a trusted proxy IP/CIDR list."
+            );
+        }
+
+        if (/^\d+$/.test(process.env.TRUST_PROXY || "")) {
+            console.warn(
+                "TRUST_PROXY hop count configured: this trusts the " +
+                "X-Forwarded-For header for client IP. The application " +
+                "MUST NOT be directly reachable from the internet, or " +
+                "clients can spoof their IP and bypass rate limits. " +
+                "Prefer explicit trusted proxy IP/CIDR configuration."
+            );
+        }
+
         await initializedb();
 
+        const stopRateLimitCleanup = startRateLimitCleanup();
         const dispatcher = startEmailOutboxDispatcher();
 
         const server = app.listen(PORT, () => {
@@ -64,6 +94,7 @@ const startServer = async () => {
                 });
 
                 await Promise.race([closeServer(server), httpTimeout]);
+                stopRateLimitCleanup();
                 await dispatcher.stop();
 
                 const db = await initializedb();

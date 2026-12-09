@@ -1,5 +1,6 @@
 const { open } = require("sqlite");
 const sqlite3 = require("sqlite3");
+const fs = require("fs");
 const path = require("path");
 const runMigrations = require("./migrationRunner");
 const {
@@ -15,12 +16,33 @@ const DEFAULT_DB_PATH = path.join(__dirname, "database.db");
 // DATABASE_PATH at a temporary database instead of the real one.
 const resolveDatabasePath = () => {
     const configuredPath = process.env.DATABASE_PATH;
+    const dbpath = typeof configuredPath === "string" && configuredPath.trim()
+        ? path.resolve(configuredPath.trim())
+        : DEFAULT_DB_PATH;
 
-    if (typeof configuredPath === "string" && configuredPath.trim()) {
-        return path.resolve(configuredPath.trim());
+    if (process.env.NODE_ENV === "production") {
+        let databaseStats;
+
+        try {
+            databaseStats = fs.statSync(dbpath);
+        } catch (error) {
+            if (error.code !== "ENOENT") {
+                throw error;
+            }
+
+            throw new Error(
+                "Production database file must already exist; refusing to initialize a new database"
+            );
+        }
+
+        if (!databaseStats.isFile()) {
+            throw new Error(
+                "Production database path must point to an existing file"
+            );
+        }
     }
 
-    return DEFAULT_DB_PATH;
+    return dbpath;
 };
 
 const INIT_LOCK_TIMEOUT_MS = 10000;
@@ -85,10 +107,18 @@ const getRawConnection = async () => {
 
             releaseInitializationLock = await acquireInitializationLock(dbpath);
 
-            db = await open({
+            const openOptions = {
                 filename: dbpath,
                 driver: sqlite3.Database
-            });
+            };
+
+            if (process.env.NODE_ENV === "production") {
+                // Avoid a create-on-open race if the database disappears
+                // after the existence check.
+                openOptions.mode = sqlite3.OPEN_READWRITE;
+            }
+
+            db = await open(openOptions);
         
             await db.run("PRAGMA busy_timeout = 5000");
             await db.run("PRAGMA foreign_keys = ON");

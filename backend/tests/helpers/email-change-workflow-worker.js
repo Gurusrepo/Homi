@@ -129,6 +129,16 @@ const createAccount = async (label = "email") => {
         201
     );
 
+    const user = await db.get(
+        "SELECT user_id, email, password FROM users WHERE user_name = ?",
+        [username]
+    );
+    assert.ok(user, "fixture user should exist");
+    await db.run(
+        "UPDATE users SET email_verified = 1 WHERE user_id = ?",
+        [user.user_id]
+    );
+
     const login = expectStatus(
         await request("/users/login", {
             method: "POST",
@@ -136,12 +146,6 @@ const createAccount = async (label = "email") => {
         }),
         200
     );
-
-    const user = await db.get(
-        "SELECT user_id, email, password FROM users WHERE user_name = ?",
-        [username]
-    );
-    assert.ok(user, "fixture user should exist");
 
     return {
         id: user.user_id,

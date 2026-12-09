@@ -1,15 +1,23 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const path = require("node:path");
 const jwt = require("jsonwebtoken");
+const bcrypt = require("bcrypt");
 const assertSafeDatabasePath = require("./database-path-safety");
 
 const backendRoot = path.resolve(__dirname, "..", "..");
 const realDatabasePath = path.join(backendRoot, "database", "database.db");
 const databasePath = process.env.DATABASE_PATH;
 const scenarioRoot = process.env.HOMI_SCENARIO_TEMP_ROOT;
+const captureFile = process.env.HOMI_EMAIL_CAPTURE_FILE;
 
-if (!databasePath || !scenarioRoot || !process.env.JWT_SECRET) {
+if (
+    !databasePath ||
+    !scenarioRoot ||
+    !process.env.JWT_SECRET ||
+    !captureFile
+) {
     throw new Error("Isolated scenario environment is incomplete");
 }
 
@@ -97,6 +105,11 @@ const createAccount = async (role = "CUSTOMER") => {
         [username]
     );
     assert.ok(user, "registered fixture user should exist");
+
+    await db.run(
+        "UPDATE users SET email_verified = 1 WHERE user_id = ?",
+        [user.user_id]
+    );
 
     if (role !== "CUSTOMER") {
         await db.run(
@@ -868,6 +881,306 @@ const concurrentLoginAndReset = async () => {
     }
 };
 
+const readCapturedEmails = () => {
+    if (!fs.existsSync(captureFile)) {
+        return [];
+    }
+
+    return fs
+        .readFileSync(captureFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+};
+
+const latestRegistrationOtp = (email) => {
+    const messages = readCapturedEmails().filter(
+        (message) =>
+            message.to === email &&
+            message.subject === "Homi - Verify your email address"
+    );
+    assert.ok(messages.length > 0, "expected a registration OTP email");
+    const match = /verification code is (\d{6})/.exec(
+        messages[messages.length - 1].text
+    );
+    assert.ok(match, "expected a six-digit registration OTP");
+    return match[1];
+};
+
+const registerPendingAccount = async (label) => {
+    accountSequence += 1;
+    const username = `registration_${label}_${process.pid}_${accountSequence}`;
+    const email = `${username}@example.test`;
+    const password = "HomiTestPassword123";
+
+    const response = await request("/users/register", {
+        method: "POST",
+        body: {
+            name: `Registration ${label}`,
+            user_name: username,
+            email,
+            password,
+            phone: String(9000000000 + accountSequence)
+        }
+    });
+    expectStatus(response, 201);
+
+    const user = await db.get(
+        `SELECT user_id, email_verified
+           FROM users
+          WHERE user_name = ?`,
+        [username]
+    );
+    assert.ok(user, "registration should create a user");
+    assert.equal(user.email_verified, 0);
+
+    return { id: user.user_id, username, email, password };
+};
+
+const registrationEmailVerification = async () => {
+    const exhausted = await registerPendingAccount("attempts");
+    const firstOtp = latestRegistrationOtp(exhausted.email);
+    const otpRecord = await db.get(
+        `SELECT otp_hash, attempts, created_at, expires_at
+           FROM registration_email_verifications
+          WHERE user_id = ?`,
+        [exhausted.id]
+    );
+    assert.equal(otpRecord.expires_at - otpRecord.created_at, 10 * 60 * 1000);
+    assert.equal(otpRecord.attempts, 0);
+    assert.match(otpRecord.otp_hash, /^[0-9a-f]{64}$/);
+    assert.notEqual(otpRecord.otp_hash, firstOtp);
+    assert.match(
+        readCapturedEmails().find((message) => message.to === exhausted.email).text,
+        /expires in 10 minutes/
+    );
+
+    const blockedLogin = await request("/users/login", {
+        method: "POST",
+        body: {
+            user_name: exhausted.username,
+            password: exhausted.password
+        }
+    });
+    assert.equal(blockedLogin.status, 401);
+
+    const wrongOtp = firstOtp === "000000" ? "111111" : "000000";
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        assert.equal(
+            (await request("/users/register/verify", {
+                method: "POST",
+                body: { email: exhausted.email, otp: wrongOtp }
+            })).status,
+            400
+        );
+    }
+    assert.equal(
+        (await db.get(
+            `SELECT attempts
+               FROM registration_email_verifications
+              WHERE user_id = ?`,
+            [exhausted.id]
+        )).attempts,
+        5
+    );
+    assert.equal(
+        (await request("/users/register/verify", {
+            method: "POST",
+            body: { email: exhausted.email, otp: firstOtp }
+        })).status,
+        400
+    );
+
+    const verified = await registerPendingAccount("verified");
+    const oldOtp = latestRegistrationOtp(verified.email);
+    assert.equal(
+        (await request("/users/register/resend", {
+            method: "POST",
+            body: { email: verified.email }
+        })).status,
+        200
+    );
+    const newOtp = latestRegistrationOtp(verified.email);
+    assert.notEqual(newOtp, oldOtp);
+
+    assert.equal(
+        (await request("/users/register/verify", {
+            method: "POST",
+            body: { email: verified.email, otp: oldOtp }
+        })).status,
+        400
+    );
+
+    const result = await request("/users/register/verify", {
+        method: "POST",
+        body: { email: verified.email, otp: newOtp }
+    });
+    expectStatus(result, 200);
+    assert.equal(typeof result.body.token, "string");
+    const claims = jwt.decode(result.body.token);
+    assert.equal(claims.user_id, verified.id);
+    assert.equal(claims.token_version, 0);
+    assert.equal(typeof claims.exp, "number");
+    assert.equal(
+        (await db.get(
+            "SELECT email_verified FROM users WHERE user_id = ?",
+            [verified.id]
+        )).email_verified,
+        1
+    );
+    assert.equal(
+        await db.get(
+            "SELECT user_id FROM registration_email_verifications WHERE user_id = ?",
+            [verified.id]
+        ),
+        undefined
+    );
+    expectStatus(
+        await request("/users/profile", { token: result.body.token }),
+        200
+    );
+    assert.equal(
+        (await request("/users/register/verify", {
+            method: "POST",
+            body: { email: verified.email, otp: newOtp }
+        })).status,
+        400
+    );
+
+    const expired = await registerPendingAccount("expired");
+    const expiredOtp = latestRegistrationOtp(expired.email);
+    await db.run(
+        `UPDATE registration_email_verifications
+            SET created_at = ?, expires_at = ?
+          WHERE user_id = ?`,
+        [Date.now() - 10 * 60 * 1000 - 1, Date.now() - 1, expired.id]
+    );
+    assert.equal(
+        (await request("/users/register/verify", {
+            method: "POST",
+            body: { email: expired.email, otp: expiredOtp }
+        })).status,
+        400
+    );
+    assert.equal(
+        (await db.get(
+            "SELECT email_verified FROM users WHERE user_id = ?",
+            [expired.id]
+        )).email_verified,
+        0
+    );
+
+    const legacyUsername = `legacy_${process.pid}_${accountSequence}`;
+    const legacyPassword = "LegacyPassword123";
+    const legacyPasswordHash = await bcrypt.hash(legacyPassword, 10);
+    await db.run(
+        `INSERT INTO users (name, user_name, email, password, phone)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+            "Existing verified account",
+            legacyUsername,
+            `${legacyUsername}@example.test`,
+            legacyPasswordHash,
+            String(9000000000 + accountSequence + 1)
+        ]
+    );
+    const legacyUser = await db.get(
+        "SELECT user_id, email_verified FROM users WHERE user_name = ?",
+        [legacyUsername]
+    );
+    assert.equal(legacyUser.email_verified, 1);
+    const legacyLogin = await request("/users/login", {
+        method: "POST",
+        body: { user_name: legacyUsername, password: legacyPassword }
+    });
+    expectStatus(legacyLogin, 200);
+    assert.equal(typeof legacyLogin.body.token, "string");
+
+    const genericResend = "If the account is pending verification, an OTP will be sent.";
+    const unknownResend = await request("/users/register/resend", {
+        method: "POST",
+        body: { email: "unknown-registration@example.test" }
+    });
+    const verifiedResend = await request("/users/register/resend", {
+        method: "POST",
+        body: { email: legacyUsername + "@example.test" }
+    });
+    assert.equal(unknownResend.status, 200);
+    assert.equal(verifiedResend.status, 200);
+    assert.equal(unknownResend.body, genericResend);
+    assert.equal(verifiedResend.body, genericResend);
+
+    const concurrent = await registerPendingAccount("concurrent");
+    const concurrentOtp = latestRegistrationOtp(concurrent.email);
+    await db.exec(`
+        CREATE TRIGGER reject_registration_verification
+        BEFORE UPDATE OF email_verified ON users
+        WHEN NEW.email_verified = 1
+        BEGIN
+            SELECT RAISE(ABORT, 'forced registration verification failure');
+        END;
+    `);
+    const failedVerification = await request("/users/register/verify", {
+        method: "POST",
+        body: { email: concurrent.email, otp: concurrentOtp }
+    });
+    assert.equal(failedVerification.status, 500);
+    assert.equal(
+        (await db.get(
+            "SELECT email_verified FROM users WHERE user_id = ?",
+            [concurrent.id]
+        )).email_verified,
+        0
+    );
+    assert.ok(
+        await db.get(
+            "SELECT user_id FROM registration_email_verifications WHERE user_id = ?",
+            [concurrent.id]
+        )
+    );
+    await db.exec("DROP TRIGGER reject_registration_verification");
+
+    const verifications = await Promise.all([
+        request("/users/register/verify", {
+            method: "POST",
+            body: { email: concurrent.email, otp: concurrentOtp }
+        }),
+        request("/users/register/verify", {
+            method: "POST",
+            body: { email: concurrent.email, otp: concurrentOtp }
+        })
+    ]);
+    assert.deepEqual(
+        verifications.map((verification) => verification.status).sort(),
+        [200, 400]
+    );
+};
+
+const registrationResendRateLimit = async () => {
+    const pending = await registerPendingAccount("rate");
+    const firstResend = await request("/users/register/resend", {
+        method: "POST",
+        body: { email: pending.email.toUpperCase() }
+    });
+    assert.equal(firstResend.status, 200);
+
+    const blockedResend = await request("/users/register/resend", {
+        method: "POST",
+        body: { email: pending.email }
+    });
+    assert.equal(blockedResend.status, 429);
+    assert.ok(blockedResend.headers.get("retry-after"));
+    assert.equal(
+        readCapturedEmails().filter(
+            (message) =>
+                message.to === pending.email &&
+                message.subject === "Homi - Verify your email address"
+        ).length,
+        2
+    );
+};
+
 const scenarios = {
     "login-and-account-state": loginAndAccountState,
     "header-and-token-validation": headerAndTokenValidation,
@@ -876,7 +1189,9 @@ const scenarios = {
     "password-reset-revokes-tokens": passwordResetRevokesTokens,
     "token-version-claims": tokenVersionClaimValidation,
     "reset-rollback-preserves-tokens": resetRollbackPreservesTokens,
-    "concurrent-login-and-reset": concurrentLoginAndReset
+    "concurrent-login-and-reset": concurrentLoginAndReset,
+    "registration-email-verification": registrationEmailVerification,
+    "registration-resend-rate-limit": registrationResendRateLimit
 };
 
 const run = async () => {

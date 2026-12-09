@@ -84,6 +84,11 @@ const createAccount = async (role = "CUSTOMER") => {
     );
     assert.ok(user, "registered fixture user should exist");
 
+    await db.run(
+        "UPDATE users SET email_verified = 1 WHERE user_id = ?",
+        [user.user_id]
+    );
+
     if (role !== "CUSTOMER") {
         await db.run(
             "UPDATE users SET role = ?, is_active = 1 WHERE user_id = ?",

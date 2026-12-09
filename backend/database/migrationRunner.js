@@ -13,7 +13,9 @@ const MIGRATIONS = [
     require("./migrations/012_customer_notifications"),
     require("./migrations/013_booking_reviews"),
     require("./migrations/014_email_change_verification"),
-    require("./migrations/015_auth_token_version")
+    require("./migrations/015_auth_token_version"),
+    require("./migrations/016_rate_limit_counters"),
+    require("./migrations/017_registration_email_verification")
 ];
 
 const createSchemaMigrationsTable = async (db) => {

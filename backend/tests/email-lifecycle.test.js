@@ -4,8 +4,10 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const assertSafeDatabasePath = require("./helpers/database-path-safety");
 
 const backendRoot = path.resolve(__dirname, "..");
+const realDatabasePath = path.join(backendRoot, "database", "database.db");
 
 const runServer = (env) =>
     new Promise((resolve) => {
@@ -52,6 +54,11 @@ test("startup fails fast on invalid email configuration before listening", async
             EMAIL_OUTBOX_MAX_ATTEMPTS: "99",
             PORT: "0"
         };
+        assertSafeDatabasePath(
+            env.DATABASE_PATH,
+            directory,
+            realDatabasePath
+        );
 
         delete env.HOMI_EMAIL_TRANSPORT;
         delete env.HOMI_EMAIL_CAPTURE_FILE;
@@ -70,6 +77,46 @@ test("startup fails fast on invalid email configuration before listening", async
             fs.existsSync(env.DATABASE_PATH),
             false,
             "the database must not be opened with invalid configuration"
+        );
+    } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test("server startup cannot use the test fallback with NODE_ENV=test", async () => {
+    const directory = fs.mkdtempSync(
+        path.join(os.tmpdir(), "homi-rate-secret-startup-")
+    );
+
+    try {
+        const env = {
+            ...process.env,
+            NODE_ENV: "test",
+            HOMI_RATE_LIMIT_TEST_MODE: "1",
+            RATE_LIMIT_SECRET: "",
+            DATABASE_PATH: path.join(directory, "database.db"),
+            HOMI_TEST_TEMP_ROOT: directory,
+            PORT: "0"
+        };
+        assertSafeDatabasePath(
+            env.DATABASE_PATH,
+            directory,
+            realDatabasePath
+        );
+
+        const result = await runServer(env);
+
+        assert.equal(result.code, 1);
+        assert.match(result.stderr, /RATE_LIMIT_SECRET/);
+        assert.equal(
+            result.stdout.includes("Server is running"),
+            false,
+            "the listener must not start with the built-in test secret"
+        );
+        assert.equal(
+            fs.existsSync(env.DATABASE_PATH),
+            false,
+            "startup must reject the missing secret before opening the database"
         );
     } finally {
         fs.rmSync(directory, { recursive: true, force: true });

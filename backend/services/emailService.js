@@ -131,6 +131,13 @@ const buildOtpEmail = ({ code, ttlSeconds }) => {
     };
 };
 
+const buildRegistrationOtpEmail = ({ code }) => ({
+    subject: "Homi - Verify your email address",
+    text:
+        `Your Homi account verification code is ${code}. ` +
+        "It expires in 10 minutes. Do not share this code with anyone."
+});
+
 const buildBlockedNoticeEmail = () => ({
     subject: "Homi - Email address request",
     text:
@@ -156,6 +163,7 @@ module.exports = {
     resetTransportForTests,
     formatFrom,
     buildOtpEmail,
+    buildRegistrationOtpEmail,
     buildBlockedNoticeEmail,
     buildCompletedNoticeEmail
 };

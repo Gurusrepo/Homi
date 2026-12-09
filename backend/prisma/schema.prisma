@@ -1,0 +1,120 @@
+// Homi - read-only representation of the existing SQLite database.
+//
+// Produced by `prisma db pull` for introspection, validation and review only.
+// The authoritative schema lives in backend/database/database.js and
+// backend/database/migrations/*.js. Never run prisma migrate, prisma db push,
+// prisma migrate dev or prisma migrate reset against this project.
+
+datasource db {
+  provider = "sqlite"
+}
+
+model addresses {
+  address_id    Int        @id @default(autoincrement())
+  user_id       Int
+  address_label String
+  street        String
+  city          String
+  state         String
+  pincode       String
+  landmark      String?
+  users         users      @relation(fields: [user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction)
+  bookings      bookings[]
+
+  @@index([user_id], map: "idx_addresses_user_id")
+}
+
+model bookings {
+  booking_id                     Int                             @id @default(autoincrement())
+  user_id                        Int
+  service_id                     Int
+  address_id                     Int?
+  address_label                  String
+  street                         String
+  city                           String
+  state                          String
+  pincode                        String
+  landmark                       String?
+  description                    String
+  preferred_date                 String
+  preferred_time                 String
+  booking_base_price             Float
+  estimated_price                Float?
+  final_price                    Float?
+  status                         String                          @default("BOOKING_REQUESTED")
+  created_at                     DateTime?                       @default(now())
+  updated_at                     DateTime?                       @default(now())
+  addresses                      addresses?                      @relation(fields: [address_id], references: [address_id], onUpdate: NoAction)
+  services                       services                        @relation(fields: [service_id], references: [service_id], onDelete: NoAction, onUpdate: NoAction)
+  users                          users                           @relation(fields: [user_id], references: [user_id], onDelete: NoAction, onUpdate: NoAction)
+  customer_booking_cancellations customer_booking_cancellations?
+
+  @@index([status], map: "idx_bookings_status")
+  @@index([address_id], map: "idx_bookings_address_id")
+  @@index([user_id], map: "idx_bookings_user_id")
+}
+
+model customer_booking_cancellations {
+  cancellation_id Int       @id @default(autoincrement())
+  booking_id      Int       @unique(map: "sqlite_autoindex_customer_booking_cancellations_1")
+  user_id         Int
+  reason_code     String
+  reason_details  String
+  review_status   String    @default("PENDING")
+  reviewed_at     DateTime?
+  review_notes    String?
+  created_at      DateTime? @default(now())
+  users           users     @relation(fields: [user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction)
+  bookings        bookings  @relation(fields: [booking_id], references: [booking_id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([user_id], map: "idx_customer_cancellations_user")
+}
+
+model password_resets {
+  reset_id   Int    @id @default(autoincrement())
+  user_id    Int    @unique(map: "sqlite_autoindex_password_resets_1")
+  otp_hash   String
+  expires_at Int
+  attempts   Int    @default(0)
+  created_at Int
+  users      users  @relation(fields: [user_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction)
+}
+
+model schema_migrations {
+  version        Int       @id @default(autoincrement())
+  migration_name String
+  applied_at     DateTime? @default(now())
+}
+
+model service_categories {
+  category_id   Int        @id @default(autoincrement())
+  category_name String     @unique(map: "sqlite_autoindex_service_categories_1")
+  is_active     Int        @default(1)
+  services      services[]
+}
+
+model services {
+  service_id         Int                @id @default(autoincrement())
+  category_id        Int
+  service_name       String
+  description        String?
+  base_price         Float              @default(0)
+  is_active          Int                @default(1)
+  bookings           bookings[]
+  service_categories service_categories @relation(fields: [category_id], references: [category_id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([category_id, service_name], map: "sqlite_autoindex_services_1")
+}
+
+model users {
+  user_id                        Int                              @id @default(autoincrement())
+  name                           String
+  user_name                      String                           @unique(map: "sqlite_autoindex_users_1")
+  password                       String
+  email                          String                           @unique(map: "sqlite_autoindex_users_2")
+  phone                          String
+  addresses                      addresses[]
+  bookings                       bookings[]
+  customer_booking_cancellations customer_booking_cancellations[]
+  password_resets                password_resets?
+}
